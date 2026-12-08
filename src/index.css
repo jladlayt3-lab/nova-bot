@@ -1,0 +1,177 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --sand-light: #F2C879;
+    --sand-mid: #E8A24A;
+    --sand-deep: #C47B2B;
+    --cyan-glow: #25E6D8;
+    --cyan-mid: #1FB5C9;
+    --cyan-deep: #0E5868;
+    --title-cream: #FFF3A8;
+    --plate-beige: #DDD0B8;
+    --plate-beige-dark: #C2B299;
+    --metal-frame: #6B7785;
+    --metal-dark: #323C47;
+    --ink-outline: #1B2026;
+  }
+
+  html, body, #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    -webkit-tap-highlight-color: transparent;
+    overscroll-behavior: none;
+  }
+}
+
+.font-game {
+  font-family: 'Fredoka', 'Plus Jakarta Sans', sans-serif;
+  letter-spacing: 0.02em;
+}
+
+.font-mono-num {
+  font-family: 'JetBrains Mono', monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Chunky cream-yellow game text with thick dark outline */
+.text-game-title {
+  color: #FFF3A8;
+  text-shadow:
+    -2px -2px 0 #1A2026,
+     2px -2px 0 #1A2026,
+    -2px  2px 0 #1A2026,
+     2px  2px 0 #1A2026,
+     0px -2px 0 #1A2026,
+     0px  2px 0 #1A2026,
+    -2px  0px 0 #1A2026,
+     2px  0px 0 #1A2026,
+     0px  4px 0 #101418;
+}
+
+.text-game-sm {
+  color: #FFF3A8;
+  text-shadow:
+    -1.5px -1.5px 0 #181D22,
+     1.5px -1.5px 0 #181D22,
+    -1.5px  1.5px 0 #181D22,
+     1.5px  1.5px 0 #181D22,
+     0px    2px   0 #101418;
+}
+
+.text-cyan-outline {
+  color: #6AF6EC;
+  text-shadow:
+    -1.5px -1.5px 0 #102028,
+     1.5px -1.5px 0 #102028,
+    -1.5px  1.5px 0 #102028,
+     1.5px  1.5px 0 #102028,
+     0px    2px   0 #0A151B;
+}
+
+.text-white-outline {
+  color: #FFFFFF;
+  text-shadow:
+    -1.5px -1.5px 0 #181D22,
+     1.5px -1.5px 0 #181D22,
+    -1.5px  1.5px 0 #181D22,
+     1.5px  1.5px 0 #181D22,
+     0px    2px   0 #101418;
+}
+
+/* Riveted metal-framed beige plate matching screenshots */
+.sci-plate {
+  background: linear-gradient(180deg, #EAE0CE 0%, #D3C5AC 55%, #C1B197 100%);
+  border: 3px solid #232A32;
+  box-shadow:
+    inset 0 2px 0 rgba(255, 255, 255, 0.65),
+    inset 0 -3px 0 rgba(88, 76, 58, 0.35),
+    0 5px 0 rgba(18, 22, 27, 0.65);
+}
+
+.sci-frame {
+  background: linear-gradient(180deg, #8795A4 0%, #62707E 45%, #49545F 100%);
+  border: 3px solid #1C2229;
+  box-shadow:
+    inset 0 2px 0 rgba(255, 255, 255, 0.35),
+    inset 0 -3px 0 rgba(20, 26, 32, 0.5),
+    0 6px 0 rgba(12, 16, 20, 0.7);
+}
+
+/* Cyan glowing primary button */
+.btn-cyan {
+  background: linear-gradient(180deg, #4EF4E8 0%, #19B7C9 52%, #138599 100%);
+  border: 2.5px solid #13222A;
+  box-shadow:
+    inset 0 2px 0 rgba(255, 255, 255, 0.6),
+    inset 0 -3px 0 rgba(7, 66, 78, 0.65),
+    0 0 16px rgba(37, 230, 216, 0.55),
+    0 3px 0 #101920;
+  transition: transform 0.12s cubic-bezier(0.16, 1, 0.3, 1), filter 0.12s ease;
+}
+.btn-cyan:active:not(:disabled) {
+  transform: translateY(2px) scale(0.97);
+}
+
+/* Slate grey secondary button */
+.btn-metal {
+  background: linear-gradient(180deg, #7C8B99 0%, #576472 52%, #404B57 100%);
+  border: 2.5px solid #192026;
+  box-shadow:
+    inset 0 2px 0 rgba(255, 255, 255, 0.35),
+    inset 0 -3px 0 rgba(22, 27, 33, 0.6),
+    0 3px 0 #10151A;
+  transition: transform 0.12s cubic-bezier(0.16, 1, 0.3, 1);
+}
+.btn-metal:active:not(:disabled) {
+  transform: translateY(2px) scale(0.97);
+}
+
+/* Danger / Retreat button */
+.btn-danger {
+  background: linear-gradient(180deg, #FF7D54 0%, #DE482B 55%, #A62B16 100%);
+  border: 3px solid #1E1A18;
+  box-shadow:
+    inset 0 2px 0 rgba(255, 220, 195, 0.5),
+    0 0 18px rgba(255, 92, 56, 0.45),
+    0 4px 0 #151210;
+}
+
+/* Header banner beveled plate */
+.banner-plate {
+  background: linear-gradient(180deg, #8F9CA9 0%, #687584 48%, #4C5764 100%);
+  border: 3px solid #1B2128;
+  box-shadow:
+    inset 0 2px 0 rgba(255, 255, 255, 0.4),
+    0 0 18px rgba(37, 230, 216, 0.3),
+    0 5px 0 #12171C;
+}
+
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+.pt-safe {
+  padding-top: max(0.5rem, env(safe-area-inset-top));
+}
+
+/* Custom thin scrollbars inside overlay panels */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@keyframes pulse-urgent {
+  0%, 100% { transform: scale(1); box-shadow: 0 0 12px rgba(239, 68, 68, 0.6); }
+  50% { transform: scale(1.06); box-shadow: 0 0 22px rgba(239, 68, 68, 0.95); }
+}
+
+.animate-urgent {
+  animation: pulse-urgent 0.65s ease-in-out infinite;
+}

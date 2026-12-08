@@ -1,0 +1,8 @@
+{
+  "name": "NOVA INVASION",
+  "description": "Sci-fi desert-planet isometric base builder and real-time PvP war Telegram Mini App with TON SPC economy.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
