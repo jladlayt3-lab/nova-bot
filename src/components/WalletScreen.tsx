@@ -42,11 +42,16 @@ export function WalletScreen() {
   const treasuryAddress = walletInfo?.treasuryAddress || '';
   const verifyMemo = walletInfo?.verifyMemo || (user ? `verify_${user.telegramId}` : '');
   const verifyPayloadBase64 = walletInfo?.verifyPayloadBase64 || '';
+  const tonkeeperUrl =
+    walletInfo?.tonkeeperUrl ||
+    (treasuryAddress
+      ? `https://app.tonkeeper.com/transfer/${treasuryAddress}?amount=100000000&text=${encodeURIComponent(verifyMemo)}`
+      : '');
   const verifyDeepLink = `ton://transfer/${treasuryAddress}?amount=100000000&text=${encodeURIComponent(verifyMemo)}`;
 
   const checkAutoVerification = useCallback(async () => {
     try {
-      const res = await apiFetch<any>('/api/wallet/check-verification', {
+      const res = await apiFetch<any>('/api/wallet/verify-check', {
         method: 'POST',
         body: JSON.stringify({}),
       });
@@ -365,24 +370,33 @@ export function WalletScreen() {
                     </button>
                   </div>
                 ) : (
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={handleOneClickVerify}
-                    className="btn-cyan w-full rounded-xl py-3 font-game text-sm text-game-sm shadow-lg"
-                  >
-                    Verify Wallet (0.1 TON)
-                  </button>
-                )}
-
-                {!awaitingVerification && treasuryAddress && !treasuryAddress.includes('xxxx') && (
-                  <a
-                    href={verifyDeepLink}
-                    onClick={() => setAwaitingVerification(true)}
-                    className="block text-[11px] font-extrabold text-teal-900 underline"
-                  >
-                    Open directly in TON Wallet
-                  </a>
+                  <div className="space-y-2">
+                    <a
+                      href={tonkeeperUrl || verifyDeepLink}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={(e) => {
+                        if (!treasuryAddress || treasuryAddress.includes('xxxx')) {
+                          e.preventDefault();
+                          showToast('Treasury wallet is not configured on the server yet.');
+                          return;
+                        }
+                        soundEngine.click();
+                        setAwaitingVerification(true);
+                      }}
+                      className="btn-cyan flex w-full items-center justify-center rounded-xl py-3 font-game text-sm text-game-sm shadow-lg"
+                    >
+                      Verify via Tonkeeper (0.1 TON)
+                    </a>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={handleOneClickVerify}
+                      className="btn-metal w-full rounded-xl py-2.5 font-game text-xs text-white"
+                    >
+                      Connect Wallet &amp; Verify (0.1 TON)
+                    </button>
+                  </div>
                 )}
               </div>
             )}

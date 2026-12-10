@@ -19,12 +19,13 @@ import {
   saveProcessedAsset,
 } from './apps/api/assetGenerator.ts';
 import {
+  buildTonkeeperVerifyUrl,
   buildVerifyCommentPayloadBase64,
-  pollToncenterVerifyPayments,
+  pollTonVerifyPayments,
   sendSpcJettonPayout,
 } from './apps/api/tonService.ts';
 import { startBackgroundWorkers } from './apps/api/workers.ts';
-import { createNovaBot } from './apps/bot/bot.ts';
+import { createNovaBot, verifyTelegramChannelMembership } from './apps/bot/bot.ts';
 import { BALANCE, getBuildingLevelSpec } from './packages/shared/balance.ts';
 import {
   BATTLE_MAX_TICKS,
@@ -107,6 +108,9 @@ function toClientProfile(u: StoreUser) {
 }
 
 async function bootstrap() {
+  await gameStore.init();
+  const bot = createNovaBot();
+
   const app = express();
   app.set('trust proxy', true);
   app.use(express.json({ limit: '15mb' }));
@@ -403,6 +407,43 @@ async function bootstrap() {
     res.json({ claimed, user: toClientProfile(gameStore.getUser(user.id)!) });
   });
 
+  app.post('/api/tasks/verify', requireAuth, async (req, res) => {
+    try {
+      const user = (req as any).user as StoreUser;
+      const questId = String(req.body?.questId || 'q_join_channel');
+      const channel = String(
+        req.body?.channel || process.env.TELEGRAM_CHANNEL_USERNAME || '@spacearmy_channel'
+      ).trim();
+
+      if (bot) {
+        try {
+          const membership = await verifyTelegramChannelMembership(bot, channel, user.telegramId);
+          if (!membership.joined) {
+            return res.status(400).json({
+              verified: false,
+              status: membership.status,
+              error: `Please join ${channel} before verifying this task.`,
+            });
+          }
+        } catch {
+          return res.status(400).json({
+            verified: false,
+            error: `Could not verify membership in ${channel}. Ensure you joined first.`,
+          });
+        }
+      }
+
+      const result = gameStore.verifyChannelTaskAndAward(user.id, questId);
+      return res.json({
+        verified: true,
+        ...result,
+        user: toClientProfile(gameStore.getUser(user.id)!),
+      });
+    } catch (e: any) {
+      return res.status(400).json({ verified: false, error: e?.message || 'Task verification failed' });
+    }
+  });
+
   app.post('/api/streak/claim', requireAuth, (req, res) => {
     try {
       const user = (req as any).user as StoreUser;
@@ -454,6 +495,7 @@ async function bootstrap() {
       isWalletVerified: user.isWalletVerified,
       verifyMemo,
       verifyPayloadBase64: buildVerifyCommentPayloadBase64(user.telegramId),
+      tonkeeperUrl: treasuryAddress ? buildTonkeeperVerifyUrl(user.telegramId, treasuryAddress) : '',
       treasuryAddress,
       hotWalletAddress: treasuryAddress,
       ledger: user.ledger,
@@ -482,14 +524,14 @@ async function bootstrap() {
         });
       }
 
-      const pollRes = await pollToncenterVerifyPayments();
+      const pollRes = await pollTonVerifyPayments();
       const freshUser = gameStore.getUser(user.id)!;
 
       if (pollRes.rateLimited && !freshUser.isWalletVerified) {
         return res.status(429).json({
           verified: false,
           rateLimited: true,
-          error: 'Toncenter API rate limit reached, retrying shortly...',
+          error: 'TON API rate limit reached, retrying shortly...',
           user: toClientProfile(freshUser),
         });
       }
@@ -579,15 +621,20 @@ async function bootstrap() {
     const overview = gameStore.getAdminOverview();
     res.json({
       ...overview,
-      withdrawals: overview.withdrawals.map((w) => ({
-        ...w,
-        username: gameStore.getUser(w.userId)?.username || `Cmdr_${w.telegramId.slice(-4)}`,
-      })),
+      withdrawals: gameStore.getAdminWithdrawals(),
     });
   });
 
   app.get('/api/admin/users', requireAdmin, (_req, res) => {
     res.json({ users: gameStore.getAdminUsersDetailed() });
+  });
+
+  app.get('/api/admin/deposits', requireAdmin, (_req, res) => {
+    res.json({ deposits: gameStore.getAdminDeposits() });
+  });
+
+  app.get('/api/admin/withdrawals', requireAdmin, (_req, res) => {
+    res.json({ withdrawals: gameStore.getAdminWithdrawals() });
   });
 
   app.get('/api/admin/leaderboard', requireAdmin, (_req, res) => {
@@ -942,7 +989,6 @@ async function bootstrap() {
   }
 
   // Launch optional grammY bot & TonAPI background worker
-  const bot = createNovaBot();
   if (bot) {
     bot.start().catch(() => {});
   }

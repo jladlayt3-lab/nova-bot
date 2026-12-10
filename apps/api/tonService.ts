@@ -4,8 +4,20 @@ import { SendMode, TonClient, WalletContractV4, internal, toNano } from '@ton/to
 import { isValidTonAddress } from '../../packages/shared/tonUtils.ts';
 import { gameStore } from './store.ts';
 
+const TONAPI_BASE = 'https://tonapi.io/v2';
 const TONCENTER_API_BASE = 'https://toncenter.com/api/v2';
 const VERIFY_AMOUNT_NANO = BigInt(100_000_000); // Exactly 0.1 TON (100,000,000 nanoTON)
+
+interface TonApiTx {
+  hash?: string;
+  in_msg?: {
+    source?: { address?: string };
+    value?: number | string;
+    decoded_op_name?: string;
+    decoded_body?: { text?: string };
+    raw_body?: string;
+  };
+}
 
 interface ToncenterTx {
   transaction_id?: { hash?: string; lt?: string };
@@ -19,17 +31,20 @@ interface ToncenterTx {
   };
 }
 
-let lastToncenterFetchAt = 0;
-let inFlightVerifyPoll: Promise<{
+export interface VerifyPollResult {
   checked: boolean;
   newlyVerifiedCount: number;
   verifiedTelegramIds: string[];
   rateLimited?: boolean;
-}> | null = null;
-let lastPollResult = {
+  provider?: 'tonapi' | 'toncenter';
+}
+
+let lastTonFetchAt = 0;
+let inFlightVerifyPoll: Promise<VerifyPollResult> | null = null;
+let lastPollResult: VerifyPollResult = {
   checked: true,
   newlyVerifiedCount: 0,
-  verifiedTelegramIds: [] as string[],
+  verifiedTelegramIds: [],
 };
 
 export function buildVerifyCommentPayloadBase64(telegramId: string): string {
@@ -37,7 +52,13 @@ export function buildVerifyCommentPayloadBase64(telegramId: string): string {
   return beginCell().storeUint(0, 32).storeStringTail(memo).endCell().toBoc().toString('base64');
 }
 
-function extractMemoText(inMsg: ToncenterTx['in_msg']): string {
+export function buildTonkeeperVerifyUrl(telegramId: string, treasuryAddress: string): string {
+  const cleanAddr = treasuryAddress.trim();
+  const memo = encodeURIComponent(`verify_${telegramId}`);
+  return `https://app.tonkeeper.com/transfer/${cleanAddr}?amount=100000000&text=${memo}`;
+}
+
+function extractToncenterMemoText(inMsg: ToncenterTx['in_msg']): string {
   if (!inMsg) return '';
   if (typeof inMsg.message === 'string' && inMsg.message.trim()) {
     return inMsg.message.trim();
@@ -52,6 +73,15 @@ function extractMemoText(inMsg: ToncenterTx['in_msg']): string {
   return '';
 }
 
+function extractTonApiMemoText(inMsg: TonApiTx['in_msg']): string {
+  if (!inMsg) return '';
+  const decodedText = inMsg.decoded_body?.text;
+  if (typeof decodedText === 'string' && decodedText.trim()) {
+    return decodedText.trim();
+  }
+  return '';
+}
+
 function formatFriendlyTonAddress(rawOrFriendly: string): string {
   try {
     return Address.parse(rawOrFriendly).toString({ bounceable: false, urlSafe: true });
@@ -60,17 +90,140 @@ function formatFriendlyTonAddress(rawOrFriendly: string): string {
   }
 }
 
+async function pollViaTonApi(treasuryAddr: string): Promise<VerifyPollResult | null> {
+  const tonApiKey = (process.env.TONAPI_KEY || '').trim();
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  if (tonApiKey) headers.Authorization = `Bearer ${tonApiKey}`;
+
+  const url = `${TONAPI_BASE}/blockchain/accounts/${encodeURIComponent(treasuryAddr)}/transactions?limit=50`;
+  const resp = await fetch(url, { headers });
+  if (resp.status === 429) {
+    return {
+      checked: false,
+      newlyVerifiedCount: 0,
+      verifiedTelegramIds: [],
+      rateLimited: true,
+      provider: 'tonapi',
+    };
+  }
+  if (!resp.ok) {
+    return null;
+  }
+
+  const json = (await resp.json()) as { transactions?: TonApiTx[] };
+  if (!Array.isArray(json.transactions)) {
+    return null;
+  }
+
+  const verifiedTelegramIds: string[] = [];
+  for (const tx of json.transactions) {
+    const txHash = tx.hash || '';
+    if (!txHash || gameStore.isVerifyTxProcessed(txHash)) continue;
+
+    const inMsg = tx.in_msg;
+    const sourceRaw = inMsg?.source?.address;
+    if (!inMsg || !sourceRaw) continue;
+
+    let valueNano = BigInt(0);
+    try {
+      valueNano = BigInt(inMsg.value ?? '0');
+    } catch {
+      continue;
+    }
+    if (valueNano !== VERIFY_AMOUNT_NANO) continue;
+
+    const memo = extractTonApiMemoText(inMsg);
+    if (!memo.startsWith('verify_')) continue;
+
+    const telegramId = memo.slice('verify_'.length).trim();
+    if (!/^\d+$/.test(telegramId)) continue;
+
+    const senderAddress = formatFriendlyTonAddress(sourceRaw);
+    const updated = gameStore.markWalletVerifiedByTelegramId(telegramId, senderAddress, txHash);
+    if (updated) {
+      verifiedTelegramIds.push(telegramId);
+    }
+  }
+
+  return {
+    checked: true,
+    newlyVerifiedCount: verifiedTelegramIds.length,
+    verifiedTelegramIds,
+    provider: 'tonapi',
+  };
+}
+
+async function pollViaToncenter(treasuryAddr: string): Promise<VerifyPollResult> {
+  const apiKey = (process.env.TONCENTER_API_KEY || '').trim();
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  if (apiKey) headers['X-API-Key'] = apiKey;
+
+  const url = `${TONCENTER_API_BASE}/getTransactions?address=${encodeURIComponent(treasuryAddr)}&limit=50`;
+  const resp = await fetch(url, { headers });
+  if (resp.status === 429) {
+    return {
+      checked: false,
+      newlyVerifiedCount: 0,
+      verifiedTelegramIds: [],
+      rateLimited: true,
+      provider: 'toncenter',
+    };
+  }
+  if (!resp.ok) {
+    throw new Error(`TON API error (${resp.status})`);
+  }
+
+  const json = (await resp.json()) as {
+    ok?: boolean;
+    result?: ToncenterTx[];
+  };
+  if (!json.ok || !Array.isArray(json.result)) {
+    throw new Error('Unexpected response from Toncenter API');
+  }
+
+  const verifiedTelegramIds: string[] = [];
+  for (const tx of json.result) {
+    const txHash = tx.transaction_id?.hash || '';
+    if (!txHash || gameStore.isVerifyTxProcessed(txHash)) continue;
+
+    const inMsg = tx.in_msg;
+    if (!inMsg || !inMsg.source) continue;
+
+    let valueNano = BigInt(0);
+    try {
+      valueNano = BigInt(inMsg.value || '0');
+    } catch {
+      continue;
+    }
+    if (valueNano !== VERIFY_AMOUNT_NANO) continue;
+
+    const memo = extractToncenterMemoText(inMsg);
+    if (!memo.startsWith('verify_')) continue;
+
+    const telegramId = memo.slice('verify_'.length).trim();
+    if (!/^\d+$/.test(telegramId)) continue;
+
+    const senderAddress = formatFriendlyTonAddress(inMsg.source);
+    const updated = gameStore.markWalletVerifiedByTelegramId(telegramId, senderAddress, txHash);
+    if (updated) {
+      verifiedTelegramIds.push(telegramId);
+    }
+  }
+
+  return {
+    checked: true,
+    newlyVerifiedCount: verifiedTelegramIds.length,
+    verifiedTelegramIds,
+    provider: 'toncenter',
+  };
+}
+
 /**
- * Fetches recent incoming transactions on TREASURY_WALLET_ADDRESS from Toncenter API,
+ * Fetches recent incoming transactions on TREASURY_WALLET_ADDRESS via TonAPI (with Toncenter fallback),
  * matches exact 0.1 TON payments whose memo starts with `verify_<telegram_id>`,
  * marks matching users verified, and records each processed tx hash for idempotency.
  */
-export async function pollToncenterVerifyPayments(): Promise<{
-  checked: boolean;
-  newlyVerifiedCount: number;
-  verifiedTelegramIds: string[];
-  rateLimited?: boolean;
-}> {
+export async function pollTonVerifyPayments(): Promise<VerifyPollResult> {
   const treasuryAddr = (
     process.env.TREASURY_WALLET_ADDRESS ||
     process.env.HOT_WALLET_ADDRESS ||
@@ -84,75 +237,25 @@ export async function pollToncenterVerifyPayments(): Promise<{
   if (inFlightVerifyPoll) {
     return inFlightVerifyPoll;
   }
-  // Throttle Toncenter polling to protect API rate limits (min 3.5s between calls)
-  if (now - lastToncenterFetchAt < 3500) {
+  if (now - lastTonFetchAt < 3500) {
     return { ...lastPollResult, newlyVerifiedCount: 0, verifiedTelegramIds: [] };
   }
 
   inFlightVerifyPoll = (async () => {
-    lastToncenterFetchAt = Date.now();
-    const apiKey = (process.env.TONCENTER_API_KEY || '').trim();
-    const headers: Record<string, string> = { Accept: 'application/json' };
-    if (apiKey) headers['X-API-Key'] = apiKey;
-
-    const url = `${TONCENTER_API_BASE}/getTransactions?address=${encodeURIComponent(treasuryAddr)}&limit=50`;
-    const resp = await fetch(url, { headers });
-    if (resp.status === 429) {
-      return {
-        checked: false,
-        newlyVerifiedCount: 0,
-        verifiedTelegramIds: [],
-        rateLimited: true,
-      };
-    }
-    if (!resp.ok) {
-      throw new Error(`Toncenter API error (${resp.status})`);
-    }
-
-    const json = (await resp.json()) as {
-      ok?: boolean;
-      result?: ToncenterTx[];
-    };
-    if (!json.ok || !Array.isArray(json.result)) {
-      throw new Error('Unexpected response from Toncenter API');
-    }
-
-    const verifiedTelegramIds: string[] = [];
-
-    for (const tx of json.result) {
-      const txHash = tx.transaction_id?.hash || '';
-      if (!txHash || gameStore.isVerifyTxProcessed(txHash)) continue;
-
-      const inMsg = tx.in_msg;
-      if (!inMsg || !inMsg.source) continue;
-
-      let valueNano = BigInt(0);
-      try {
-        valueNano = BigInt(inMsg.value || '0');
-      } catch {
-        continue;
+    lastTonFetchAt = Date.now();
+    try {
+      const tonApiResult = await pollViaTonApi(treasuryAddr);
+      if (tonApiResult && tonApiResult.checked) {
+        lastPollResult = tonApiResult;
+        return tonApiResult;
       }
-      if (valueNano !== VERIFY_AMOUNT_NANO) continue;
-
-      const memo = extractMemoText(inMsg);
-      if (!memo.startsWith('verify_')) continue;
-
-      const telegramId = memo.slice('verify_'.length).trim();
-      if (!/^\d+$/.test(telegramId)) continue;
-
-      const senderAddress = formatFriendlyTonAddress(inMsg.source);
-      const updated = gameStore.markWalletVerifiedByTelegramId(telegramId, senderAddress, txHash);
-      if (updated) {
-        verifiedTelegramIds.push(telegramId);
-      }
+    } catch {
+      // Fallback to Toncenter when TonAPI is unreachable
     }
 
-    lastPollResult = {
-      checked: true,
-      newlyVerifiedCount: verifiedTelegramIds.length,
-      verifiedTelegramIds,
-    };
-    return lastPollResult;
+    const tcResult = await pollViaToncenter(treasuryAddr);
+    lastPollResult = tcResult;
+    return tcResult;
   })();
 
   try {
@@ -161,6 +264,8 @@ export async function pollToncenterVerifyPayments(): Promise<{
     inFlightVerifyPoll = null;
   }
 }
+
+export const pollToncenterVerifyPayments = pollTonVerifyPayments;
 
 export async function sendSpcJettonPayout(params: {
   withdrawalId: string;
@@ -215,25 +320,24 @@ export async function sendSpcJettonPayout(params: {
     const forwardPayload = beginCell().storeUint(0, 32).storeStringTail(memoText).endCell();
     const jettonAmount = BigInt(Math.round(params.amount * 1_000_000_000));
     body = beginCell()
-      .storeUint(0x0f8a7ea5, 32) // TEP-74 jetton transfer op
-      .storeUint(0, 64) // query_id
+      .storeUint(0x0f8a7ea5, 32)
+      .storeUint(0, 64)
       .storeCoins(jettonAmount)
-      .storeAddress(destAddress) // destination
-      .storeAddress(wallet.address) // response_destination
-      .storeBit(false) // no custom_payload
-      .storeCoins(toNano('0.01')) // forward_ton_amount
-      .storeBit(true) // forward_payload in ref
+      .storeAddress(destAddress)
+      .storeAddress(wallet.address)
+      .storeBit(false)
+      .storeCoins(toNano('0.01'))
+      .storeBit(true)
       .storeRef(forwardPayload)
       .endCell();
   } else {
-    // Fallback comment cell payload if custom Jetton master is unset
     body = beginCell().storeUint(0, 32).storeStringTail(memoText).endCell();
   }
 
   await walletContract.sendTransfer({
     seqno,
     secretKey: keyPair.secretKey,
-    timeout: validUntilOffsetSec, // Sets on-chain validUntil timestamp (now + 300s)
+    timeout: validUntilOffsetSec,
     sendMode: SendMode.PAY_GAS_SEPARATELY + SendMode.IGNORE_ERRORS,
     messages: [
       internal({

@@ -1,11 +1,15 @@
 import crypto from 'crypto';
-import fs from 'fs';
-import path from 'path';
 import {
   creditPgReferralCommission,
+  getPgPool,
+  loadAppStateFromPg,
   markPgWalletVerified,
   recordPgUserRegistration,
+  runPgMigrations,
+  saveAppStateToPg,
   setPgUserBanned,
+  syncPgUserBalances,
+  upsertPgWithdrawal,
 } from './db.ts';
 import {
   BALANCE,
@@ -22,15 +26,11 @@ import type {
   LedgerEntryDTO,
   PlayerProfileDTO,
   QuestState,
-  ReferralFriendDTO,
   SupportedLang,
   TrainingQueueItem,
   UnitType,
   WarTargetDTO,
 } from '../../packages/shared/types.ts';
-
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-const DB_FILE = path.join(DATA_DIR, 'nova_db.json');
 
 export interface WithdrawalRequest {
   id: string;
@@ -424,23 +424,47 @@ class GameStore {
   private state: PersistedState;
   private idempotencySeen = new Set<string>();
   private userLocks = new Set<string>();
+  private pgInitialized = false;
+  private pgWriteChain: Promise<void> = Promise.resolve();
 
   constructor() {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-    }
-    if (fs.existsSync(DB_FILE)) {
-      try {
-        const raw = fs.readFileSync(DB_FILE, 'utf8');
-        this.state = JSON.parse(raw);
-        this.sanitizeLoadedState();
-      } catch {
-        this.state = buildSeedState();
-        this.persist();
-      }
+    this.state = buildSeedState();
+  }
+
+  public async init(): Promise<void> {
+    if (this.pgInitialized) return;
+    this.pgInitialized = true;
+
+    const pool = getPgPool();
+    if (!pool) return;
+
+    await runPgMigrations();
+    const saved = await loadAppStateFromPg<PersistedState>();
+    if (saved && saved.users && Object.keys(saved.users).length > 0) {
+      this.state = saved;
+      this.sanitizeLoadedState();
     } else {
-      this.state = buildSeedState();
-      this.persist();
+      await saveAppStateToPg(this.state);
+      for (const u of Object.values(this.state.users)) {
+        await syncPgUserBalances({
+          telegramId: u.telegramId,
+          username: u.username,
+          avatarId: u.avatarId,
+          activeSkin: u.activeSkin || u.avatarId,
+          spcBalance: u.spcBalance,
+          tonBalance: u.tonBalance || 0,
+          crystals: u.crystals,
+          food: u.food,
+          trophies: u.trophies,
+          power: u.power,
+          isWalletVerified: u.isWalletVerified,
+          walletAddress: u.walletAddress || u.tonAddress || null,
+          isBanned: Boolean(u.isBanned || u.banned),
+        });
+      }
+      for (const wd of this.state.withdrawals) {
+        await upsertPgWithdrawal(wd);
+      }
     }
   }
 
@@ -528,11 +552,13 @@ class GameStore {
   }
 
   private persist() {
-    try {
-      fs.writeFileSync(DB_FILE, JSON.stringify(this.state, null, 2));
-    } catch {
-      // ignore disk write issues in read-only edge envs
-    }
+    if (!getPgPool()) return;
+    const snapshot = this.state;
+    this.pgWriteChain = this.pgWriteChain
+      .then(() => saveAppStateToPg(snapshot))
+      .catch(() => {
+        // Non-fatal retry on next mutation if PG connection blips
+      });
   }
 
   public withUserLock<T>(userId: string, fn: () => T): T {
@@ -843,7 +869,7 @@ class GameStore {
         memo: `${pctNum}% from ${earner.username}`,
       });
     }
-    void creditPgReferralCommission(earner.telegramId, earnedSpc);
+    void creditPgReferralCommission(earner.telegramId, earnedSpc, pctNum);
   }
 
   private creditAutoMiningSpc(u: StoreUser, rawAmount: number): number {
@@ -1190,7 +1216,7 @@ class GameStore {
       if (!q) throw new Error('Quest not found');
       if (q.claimed) throw new Error('Already claimed');
       if (q.code === 'JOIN_NOVA_CHANNEL' && q.progress < q.target) {
-        q.progress = q.target; // Verified via Bot / Mini App callback
+        throw new Error('Verify channel membership first via /api/tasks/verify');
       }
       if (q.progress < q.target) throw new Error('Quest not completed yet');
 
@@ -1205,6 +1231,33 @@ class GameStore {
       );
       u.battlePassXp += 35;
       return { quest: q, spcCredited };
+    });
+  }
+
+  public verifyChannelTaskAndAward(userId: string, questId = 'q_join_channel') {
+    return this.withUserLock(userId, () => {
+      const u = this.getUser(userId);
+      if (!u) throw new Error('User not found');
+      const q = u.quests.find(
+        (item) => item.id === questId || item.code === 'JOIN_NOVA_CHANNEL'
+      );
+      if (!q) throw new Error('Channel quest not found');
+      if (q.claimed) {
+        return { quest: q, spcCredited: 0, alreadyClaimed: true };
+      }
+
+      q.progress = q.target;
+      q.claimed = true;
+      u.crystals += q.rewardCrystals;
+      const spcCredited = this.creditSpcWithCaps(
+        u,
+        q.rewardSpc,
+        'QUEST',
+        `quest_${u.id}_${q.id}`,
+        `Quest: ${q.title}`
+      );
+      u.battlePassXp += 35;
+      return { quest: q, spcCredited, alreadyClaimed: false };
     });
   }
 
@@ -1288,7 +1341,7 @@ class GameStore {
           friend.qualified = true;
         }
       }
-      void markPgWalletVerified(u.telegramId, cleanAddr);
+      void markPgWalletVerified(u.telegramId, cleanAddr, txHash);
       return { isWalletVerified: true, walletAddress: cleanAddr, txHash };
     });
   }
@@ -1349,6 +1402,7 @@ class GameStore {
         status: wd.status,
         memo: `${toAddress.slice(0, 4)}...${toAddress.slice(-4)}`,
       });
+      void upsertPgWithdrawal(wd);
       return wd;
     });
   }
@@ -1495,6 +1549,48 @@ class GameStore {
     };
   }
 
+  public getAdminWithdrawals() {
+    return this.state.withdrawals.map((w) => ({
+      ...w,
+      username: this.state.users[w.userId]?.username || `Cmdr_${w.telegramId.slice(-4)}`,
+    }));
+  }
+
+  public getAdminDeposits() {
+    const records: Array<{
+      id: string;
+      userId: string;
+      telegramId: string;
+      username: string;
+      currency: string;
+      amount: number;
+      status: string;
+      txHash: string | null;
+      memo: string | null;
+      createdAt: number;
+    }> = [];
+
+    for (const u of Object.values(this.state.users)) {
+      for (const l of u.ledger || []) {
+        if (l.kind === 'WALLET_VERIFY') {
+          records.push({
+            id: l.id,
+            userId: u.id,
+            telegramId: u.telegramId,
+            username: u.username,
+            currency: l.currency,
+            amount: l.amount,
+            status: l.status,
+            txHash: l.txHash || null,
+            memo: l.memo || null,
+            createdAt: l.createdAt,
+          });
+        }
+      }
+    }
+    return records.sort((a, b) => b.createdAt - a.createdAt);
+  }
+
   public getWithdrawalById(withdrawalId: string): WithdrawalRequest | undefined {
     return this.state.withdrawals.find((w) => w.id === withdrawalId);
   }
@@ -1513,6 +1609,7 @@ class GameStore {
       ledgerRow.txHash = txHash;
     }
     this.logAudit(actor, 'WITHDRAW_APPROVE_PAYOUT', wd.id, `${wd.netSpc} SPC to ${wd.toAddress} (${txHash})`);
+    void upsertPgWithdrawal(wd);
     this.persist();
     return wd;
   }
@@ -1544,6 +1641,7 @@ class GameStore {
     wd.reviewedBy = actor;
     wd.updatedAt = Date.now();
     this.logAudit(actor, `WITHDRAW_${action}`, wd.id, `${wd.amountSpc} SPC for ${wd.telegramId}`);
+    void upsertPgWithdrawal(wd);
     this.persist();
     return wd;
   }
@@ -1618,6 +1716,21 @@ class GameStore {
     }
     if (typeof patch.shadowBanned === 'boolean') u.shadowBanned = patch.shadowBanned;
     this.logAudit(actor, 'USER_ADJUST', u.telegramId, JSON.stringify(patch));
+    void syncPgUserBalances({
+      telegramId: u.telegramId,
+      username: u.username,
+      avatarId: u.avatarId,
+      activeSkin: u.activeSkin || u.avatarId,
+      spcBalance: u.spcBalance,
+      tonBalance: u.tonBalance || 0,
+      crystals: u.crystals,
+      food: u.food,
+      trophies: u.trophies,
+      power: u.power,
+      isWalletVerified: u.isWalletVerified,
+      walletAddress: u.walletAddress || u.tonAddress || null,
+      isBanned: Boolean(u.isBanned || u.banned),
+    });
     this.persist();
     return u;
   }

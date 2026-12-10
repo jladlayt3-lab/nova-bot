@@ -1,4 +1,5 @@
--- NOVA INVASION — PostgreSQL 15 Schema Migration (001_init.sql)
+-- NOVA INVASION — Unified PostgreSQL Schema Migration (001_init.sql)
+-- Idempotent for startup execution and Render PostgreSQL deployments.
 
 CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
@@ -7,14 +8,18 @@ CREATE TABLE IF NOT EXISTS users (
   telegram_id BIGINT UNIQUE NOT NULL,
   username VARCHAR(64) NOT NULL DEFAULT 'Commander',
   avatar_id VARCHAR(32) NOT NULL DEFAULT 'cmd_1',
+  active_skin VARCHAR(32) NOT NULL DEFAULT 'cmd_1',
   lang VARCHAR(8) NOT NULL DEFAULT 'en',
   role VARCHAR(16) NOT NULL DEFAULT 'PLAYER',
-  trophies INT NOT NULL DEFAULT 640,
+  trophies INT NOT NULL DEFAULT 500,
   power INT NOT NULL DEFAULT 18400,
   shield_until TIMESTAMPTZ,
   daily_streak INT NOT NULL DEFAULT 1,
   last_streak_claim DATE,
   tutorial_step INT NOT NULL DEFAULT 0,
+  referrer_id BIGINT REFERENCES users(telegram_id) ON DELETE SET NULL,
+  is_wallet_verified BOOLEAN NOT NULL DEFAULT FALSE,
+  wallet_address VARCHAR(255),
   is_banned BOOLEAN NOT NULL DEFAULT FALSE,
   is_shadow_banned BOOLEAN NOT NULL DEFAULT FALSE,
   fingerprint_hash VARCHAR(128),
@@ -22,6 +27,14 @@ CREATE TABLE IF NOT EXISTS users (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Ensure columns exist if upgrading from an earlier schema
+ALTER TABLE users
+  ADD COLUMN IF NOT EXISTS active_skin VARCHAR(32) NOT NULL DEFAULT 'cmd_1',
+  ADD COLUMN IF NOT EXISTS referrer_id BIGINT,
+  ADD COLUMN IF NOT EXISTS is_wallet_verified BOOLEAN NOT NULL DEFAULT FALSE,
+  ADD COLUMN IF NOT EXISTS wallet_address VARCHAR(255),
+  ADD COLUMN IF NOT EXISTS is_banned BOOLEAN NOT NULL DEFAULT FALSE;
 
 CREATE TABLE IF NOT EXISTS balances (
   user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
@@ -31,16 +44,19 @@ CREATE TABLE IF NOT EXISTS balances (
   energy_updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   gems INT NOT NULL DEFAULT 50 CHECK (gems >= 0),
   spc_balance NUMERIC(18, 6) NOT NULL DEFAULT 0.042800 CHECK (spc_balance >= 0),
+  ton_balance NUMERIC(18, 6) NOT NULL DEFAULT 0 CHECK (ton_balance >= 0),
   spc_earned_today NUMERIC(18, 6) NOT NULL DEFAULT 0,
   spc_day DATE NOT NULL DEFAULT CURRENT_DATE,
   version INT NOT NULL DEFAULT 1
 );
 
+ALTER TABLE balances
+  ADD COLUMN IF NOT EXISTS ton_balance NUMERIC(18, 6) NOT NULL DEFAULT 0;
+
 CREATE TABLE IF NOT EXISTS wallets (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id UUID UNIQUE NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  ton_address VARCHAR(64),
-  deposit_memo VARCHAR(32) UNIQUE NOT NULL,
+  ton_address VARCHAR(128),
   ton_proof_verified BOOLEAN NOT NULL DEFAULT FALSE,
   connected_at TIMESTAMPTZ
 );
@@ -133,55 +149,50 @@ CREATE TABLE IF NOT EXISTS user_quests (
 );
 
 CREATE TABLE IF NOT EXISTS referrals (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  referrer_id UUID NOT NULL REFERENCES users(id),
-  referred_id UUID UNIQUE NOT NULL REFERENCES users(id),
-  tier INT NOT NULL DEFAULT 1,
-  qualified BOOLEAN NOT NULL DEFAULT FALSE,
+  id SERIAL PRIMARY KEY,
+  referrer_id BIGINT NOT NULL,
+  referred_id BIGINT UNIQUE NOT NULL,
+  total_earned NUMERIC(18, 6) NOT NULL DEFAULT 0,
   earned_crystals INT NOT NULL DEFAULT 0,
-  earned_spc NUMERIC(18, 6) NOT NULL DEFAULT 0,
+  qualified BOOLEAN NOT NULL DEFAULT FALSE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS deposits (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id UUID NOT NULL REFERENCES users(id),
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  telegram_id BIGINT,
   tx_hash VARCHAR(128) NOT NULL,
-  lt BIGINT NOT NULL,
-  amount_spc NUMERIC(18, 6) NOT NULL,
+  lt BIGINT NOT NULL DEFAULT 0,
+  currency VARCHAR(16) NOT NULL DEFAULT 'TON',
+  amount_spc NUMERIC(18, 6) NOT NULL DEFAULT 0.1,
+  memo VARCHAR(128),
   status VARCHAR(24) NOT NULL DEFAULT 'CONFIRMED',
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE (tx_hash, lt)
 );
 
+CREATE TABLE IF NOT EXISTS processed_verify_txs (
+  tx_hash VARCHAR(128) PRIMARY KEY,
+  telegram_id BIGINT,
+  sender_address VARCHAR(255),
+  amount_ton NUMERIC(18, 6) NOT NULL DEFAULT 0.1,
+  processed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE TABLE IF NOT EXISTS withdrawals (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id UUID NOT NULL REFERENCES users(id),
-  to_address VARCHAR(64) NOT NULL,
+  id VARCHAR(64) PRIMARY KEY,
+  user_id VARCHAR(64) NOT NULL,
+  telegram_id BIGINT NOT NULL,
+  to_address VARCHAR(255) NOT NULL,
   amount_spc NUMERIC(18, 6) NOT NULL,
   fee_spc NUMERIC(18, 6) NOT NULL,
+  net_spc NUMERIC(18, 6) NOT NULL,
   status VARCHAR(24) NOT NULL DEFAULT 'PENDING',
   tx_hash VARCHAR(128),
-  reviewed_by UUID,
+  reviewed_by VARCHAR(64),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-CREATE TABLE IF NOT EXISTS alliances (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  name VARCHAR(48) UNIQUE NOT NULL,
-  tag VARCHAR(8) UNIQUE NOT NULL,
-  description TEXT NOT NULL DEFAULT '',
-  trophies INT NOT NULL DEFAULT 0,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-CREATE TABLE IF NOT EXISTS alliance_members (
-  alliance_id UUID NOT NULL REFERENCES alliances(id) ON DELETE CASCADE,
-  user_id UUID UNIQUE NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  role VARCHAR(16) NOT NULL DEFAULT 'MEMBER',
-  donated_troops INT NOT NULL DEFAULT 0,
-  joined_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS seasons (
@@ -212,25 +223,6 @@ CREATE TABLE IF NOT EXISTS events (
   active BOOLEAN NOT NULL DEFAULT TRUE
 );
 
-CREATE TABLE IF NOT EXISTS shop_items (
-  id VARCHAR(48) PRIMARY KEY,
-  title VARCHAR(64) NOT NULL,
-  category VARCHAR(24) NOT NULL,
-  stars_price INT,
-  spc_price NUMERIC(18, 6),
-  payload_json JSONB NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS purchases (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id UUID NOT NULL REFERENCES users(id),
-  item_id VARCHAR(48) REFERENCES shop_items(id),
-  currency VARCHAR(16) NOT NULL,
-  amount NUMERIC(18, 6) NOT NULL,
-  telegram_charge_id VARCHAR(128) UNIQUE,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
 CREATE TABLE IF NOT EXISTS notifications (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id UUID NOT NULL REFERENCES users(id),
@@ -240,20 +232,11 @@ CREATE TABLE IF NOT EXISTS notifications (
 );
 
 CREATE TABLE IF NOT EXISTS audit_logs (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  id VARCHAR(64) PRIMARY KEY,
   actor_id VARCHAR(64) NOT NULL,
   action VARCHAR(64) NOT NULL,
   target_id VARCHAR(64),
-  details JSONB,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-CREATE TABLE IF NOT EXISTS admin_users (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  email VARCHAR(128) UNIQUE NOT NULL,
-  role VARCHAR(24) NOT NULL DEFAULT 'ADMIN',
-  totp_secret VARCHAR(64),
-  password_hash TEXT NOT NULL,
+  details TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -264,6 +247,15 @@ CREATE TABLE IF NOT EXISTS config_kv (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- Durable JSONB state snapshot in PostgreSQL (replaces local nova_db.json completely)
+CREATE TABLE IF NOT EXISTS nova_app_state (
+  id INT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+  state_json JSONB NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE INDEX IF NOT EXISTS idx_users_power ON users(power DESC);
 CREATE INDEX IF NOT EXISTS idx_users_trophies ON users(trophies DESC);
 CREATE INDEX IF NOT EXISTS idx_users_shield ON users(shield_until);
+CREATE INDEX IF NOT EXISTS idx_users_referrer_id ON users(referrer_id);
+CREATE INDEX IF NOT EXISTS idx_referrals_referrer_id ON referrals(referrer_id);

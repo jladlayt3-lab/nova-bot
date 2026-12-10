@@ -2,13 +2,27 @@ import { Bot, InlineKeyboard } from 'grammy';
 import { recordPgUserRegistration } from '../api/db.ts';
 import { gameStore } from '../api/store.ts';
 
-export function createNovaBot() {
+export interface NovaBotInstance extends Bot {
+  telegram: {
+    getChatMember: (
+      chatId: string | number,
+      userId: string | number
+    ) => ReturnType<Bot['api']['getChatMember']>;
+  };
+}
+
+export function createNovaBot(): NovaBotInstance | null {
   const token = process.env.BOT_TOKEN || process.env.TELEGRAM_BOT_TOKEN;
   if (!token) {
     return null;
   }
 
-  const bot = new Bot(token);
+  const bot = new Bot(token) as NovaBotInstance;
+  bot.telegram = {
+    getChatMember: (chatId: string | number, userId: string | number) =>
+      bot.api.getChatMember(chatId, Number(userId)),
+  };
+
   const frontendUrl =
     process.env.FRONTEND_URL ||
     process.env.MINI_APP_URL ||
@@ -33,10 +47,11 @@ export function createNovaBot() {
     );
     await recordPgUserRegistration(tgId, username, user.referrerId || undefined);
 
+    const inviteUrl = `https://t.me/spacearmy_bot?start=ref_${tgId}`;
     const kb = new InlineKeyboard()
       .webApp('🚀 Open Nova Bot', frontendUrl)
       .row()
-      .url('Join Community', 'https://t.me/spacearmy_bot');
+      .url('👥 Invite Friends', inviteUrl);
 
     await ctx.reply(
       `Welcome Commander ${user.username}!\n\nCommand your desert base, mine Crystals & SPC, raid rival bases, and earn 5% referral commissions.\n\nID: ${user.telegramId}\nPower: ${user.power.toLocaleString()}`,
@@ -59,7 +74,9 @@ export function createNovaBot() {
 
   bot.command('invite', async (ctx) => {
     const tgId = ctx.from?.id ? String(ctx.from.id) : '749208573';
-    await ctx.reply(`Share your recruitment link:\nhttps://t.me/spacearmy_bot?start=ref_${tgId}`);
+    const inviteUrl = `https://t.me/spacearmy_bot?start=ref_${tgId}`;
+    const kb = new InlineKeyboard().url('👥 Invite Friends', inviteUrl);
+    await ctx.reply(`Share your recruitment link:\n${inviteUrl}`, { reply_markup: kb });
   });
 
   bot.command('help', async (ctx) => {
@@ -81,4 +98,19 @@ export function createNovaBot() {
   });
 
   return bot;
+}
+
+const JOINED_STATUSES = new Set(['member', 'administrator', 'creator']);
+
+export async function verifyTelegramChannelMembership(
+  bot: NovaBotInstance,
+  channel: string,
+  telegramUserId: string
+): Promise<{ joined: boolean; status: string }> {
+  const member = await bot.telegram.getChatMember(channel, Number(telegramUserId));
+  const status = String(member?.status || 'left');
+  return {
+    joined: JOINED_STATUSES.has(status),
+    status,
+  };
 }

@@ -28,6 +28,7 @@ export function QuestsScreen() {
   const showToast = useGameStore((s) => s.showToast);
   const [tab, setTab] = useState<'all' | 'daily' | 'weekly' | 'achievements' | 'special'>('all');
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [openedChannelIds, setOpenedChannelIds] = useState<Record<string, boolean>>({});
 
   if (!user) return null;
 
@@ -38,11 +39,30 @@ export function QuestsScreen() {
     soundEngine.collect();
     setBusyId(q.id);
     try {
-      const res = await apiFetch(`/api/quests/${q.id}/claim`, { method: 'POST' });
+      const res = await apiFetch('/api/quests/' + q.id + '/claim', { method: 'POST' });
       confetti({ particleCount: 45, spread: 60, origin: { y: 0.7 } });
       showToast(`+${q.rewardCrystals} Crystals · +${res.spcCredited || 0} SPC`);
     } catch (e: any) {
       showToast(e.message);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleVerifyChannelTask = async (q: QuestState) => {
+    soundEngine.click();
+    setBusyId(q.id);
+    try {
+      const res = await apiFetch<any>('/api/tasks/verify', {
+        method: 'POST',
+        body: JSON.stringify({ questId: q.id }),
+      });
+      if (res?.verified) {
+        confetti({ particleCount: 45, spread: 60, origin: { y: 0.7 } });
+        showToast(`Verified! +${q.rewardCrystals} Crystals · +${res.spcCredited || 0} SPC`);
+      }
+    } catch (e: any) {
+      showToast(e?.message || 'Join the channel first, then tap Verify.');
     } finally {
       setBusyId(null);
     }
@@ -75,8 +95,13 @@ export function QuestsScreen() {
   const handleGo = (q: QuestState) => {
     soundEngine.click();
     if (q.externalUrl) {
-      window.open(q.externalUrl, '_blank', 'noopener,noreferrer');
-      handleClaim(q);
+      setOpenedChannelIds((prev) => ({ ...prev, [q.id]: true }));
+      const tg = (window as any).Telegram?.WebApp;
+      if (tg?.openTelegramLink && q.externalUrl.startsWith('https://t.me/')) {
+        tg.openTelegramLink(q.externalUrl);
+      } else if (tg?.openLink) {
+        tg.openLink(q.externalUrl);
+      }
       return;
     }
     if (q.deepLink.startsWith('building:')) {
@@ -145,6 +170,9 @@ export function QuestsScreen() {
           {filtered.map((q) => {
             const pct = Math.min(100, Math.round((q.progress / Math.max(1, q.target)) * 100));
             const complete = q.progress >= q.target;
+            const isChannelTask = q.code === 'JOIN_NOVA_CHANNEL' || Boolean(q.externalUrl);
+            const hasOpenedChannel = Boolean(openedChannelIds[q.id]);
+
             return (
               <div key={q.id} className="sci-plate flex items-center gap-2.5 rounded-2xl p-2.5">
                 <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-full overflow-hidden">
@@ -188,6 +216,27 @@ export function QuestsScreen() {
                     >
                       {t('claim')}
                     </button>
+                  ) : isChannelTask ? (
+                    hasOpenedChannel ? (
+                      <button
+                        type="button"
+                        disabled={busyId === q.id}
+                        onClick={() => handleVerifyChannelTask(q)}
+                        className="btn-cyan min-w-[78px] rounded-xl px-3 py-2.5 font-game text-sm text-game-sm"
+                      >
+                        {busyId === q.id ? '...' : 'VERIFY'}
+                      </button>
+                    ) : (
+                      <a
+                        href={q.externalUrl || 'https://t.me/spacearmy_bot'}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={() => handleGo(q)}
+                        className="btn-metal inline-flex items-center justify-center min-w-[78px] rounded-xl px-3 py-2.5 font-game text-base text-game-sm"
+                      >
+                        {t('go')}
+                      </a>
+                    )
                   ) : (
                     <button
                       type="button"

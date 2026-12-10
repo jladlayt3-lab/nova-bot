@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import test from 'node:test';
 import { Cell } from '@ton/core';
 import { gameStore, isTelegramAdmin } from '../apps/api/store.ts';
-import { buildVerifyCommentPayloadBase64 } from '../apps/api/tonService.ts';
+import { buildTonkeeperVerifyUrl, buildVerifyCommentPayloadBase64 } from '../apps/api/tonService.ts';
 import { getBuildingLevelSpec } from '../packages/shared/balance.ts';
 import { isValidTonAddress } from '../packages/shared/tonUtils.ts';
 
@@ -222,4 +223,43 @@ test('commitBattleResult updates attacker trophies, loot, WIN_3_RAIDS quest, pow
   assert.equal(attacker.trophies, startTrophies + 36);
   assert.equal(attacker.units.trooper, 8);
 });
+
+test('Store avoids fs/nova_db.json, builds Tonkeeper verify URL, verifies channel task, and lists admin deposits/withdrawals', () => {
+  const storeSource = fs.readFileSync('apps/api/store.ts', 'utf8');
+  assert.equal(storeSource.includes('nova_db.json'), false);
+  assert.equal(storeSource.includes("from 'fs'"), false);
+
+  const tkUrl = buildTonkeeperVerifyUrl('123456789', 'EQTreasuryExampleAddress');
+  assert.equal(
+    tkUrl,
+    'https://app.tonkeeper.com/transfer/EQTreasuryExampleAddress?amount=100000000&text=verify_123456789'
+  );
+
+  const now = Date.now();
+  const ref = gameStore.getOrCreateTelegramUser(`ch_ref_${now}`, 'ChanRef');
+  const child = gameStore.getOrCreateTelegramUser(`ch_child_${now}`, 'ChanChild', 'en', `ref_${ref.telegramId}`);
+  gameStore.markWalletVerified(child.id, 'UQBxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx94K2', `tx_ch_${now}`);
+
+  // Unverified channel claim must throw
+  assert.throws(() => gameStore.claimQuest(child.id, 'q_join_channel'));
+
+  const refSpcBefore = ref.spcBalance;
+  const award = gameStore.verifyChannelTaskAndAward(child.id, 'q_join_channel');
+  assert.equal(award.alreadyClaimed, false);
+  assert.equal(award.quest.claimed, true);
+  assert.ok(award.spcCredited > 0);
+  assert.ok(ref.spcBalance > refSpcBefore, 'Referrer receives 5% commission from verified channel task SPC');
+
+  // Re-verifying is idempotent
+  const repeat = gameStore.verifyChannelTaskAndAward(child.id, 'q_join_channel');
+  assert.equal(repeat.alreadyClaimed, true);
+  assert.equal(repeat.spcCredited, 0);
+
+  const deposits = gameStore.getAdminDeposits();
+  assert.ok(deposits.some((d) => d.telegramId === child.telegramId && d.currency === 'TON'));
+
+  const withdrawals = gameStore.getAdminWithdrawals();
+  assert.ok(Array.isArray(withdrawals));
+});
+
 
