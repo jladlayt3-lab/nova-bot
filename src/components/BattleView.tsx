@@ -67,6 +67,11 @@ export function BattleView({ target, replayRecord, onClose }: BattleViewProps) {
   const [replaySpeed, setReplaySpeed] = useState<1 | 2>(1);
   const replaySpeedRef = useRef<1 | 2>(1);
   replaySpeedRef.current = replaySpeed;
+  const resultModalRef = useRef<BattleReplayRecord | null>(null);
+  resultModalRef.current = resultModal;
+  const assetUrlsRef = useRef(assetUrls);
+  assetUrlsRef.current = assetUrls;
+  const assetsReady = Boolean(assetUrls['bg_battle_arena.png']);
 
   selectedUnitRef.current = selectedUnit;
 
@@ -86,6 +91,7 @@ export function BattleView({ target, replayRecord, onClose }: BattleViewProps) {
     let app: PIXI.Application | null = null;
     let simTimer: number | null = null;
     let shakeAmount = 0;
+    const cleanups: Array<() => void> = [];
 
     const world = new PIXI.Container();
     const buildingLayer = new PIXI.Container();
@@ -136,7 +142,7 @@ export function BattleView({ target, replayRecord, onClose }: BattleViewProps) {
     const texCache = new Map<string, PIXI.Texture>();
     const loadTex = async (filename: string) => {
       if (texCache.has(filename)) return texCache.get(filename)!;
-      const url = assetUrls[filename];
+      const url = assetUrlsRef.current[filename];
       if (!url) return PIXI.Texture.EMPTY;
       const img = await loadImageElement(url);
       const tex = PIXI.Texture.from(img);
@@ -176,6 +182,7 @@ export function BattleView({ target, replayRecord, onClose }: BattleViewProps) {
       host.appendChild(instance.canvas);
 
       const fitScale = () => {
+        if (destroyed || world.destroyed || !world.scale) return;
         const w = host.clientWidth || ARENA_WIDTH;
         const h = host.clientHeight || ARENA_HEIGHT;
         const s = Math.max(w / ARENA_WIDTH, h / ARENA_HEIGHT);
@@ -185,6 +192,7 @@ export function BattleView({ target, replayRecord, onClose }: BattleViewProps) {
       };
       fitScale();
       window.addEventListener('resize', fitScale);
+      cleanups.push(() => window.removeEventListener('resize', fitScale));
 
       // Load textures
       const [
@@ -497,6 +505,7 @@ export function BattleView({ target, replayRecord, onClose }: BattleViewProps) {
 
       if (!isReplay) {
         instance.canvas.addEventListener('pointerdown', (e) => {
+          if (destroyed || world.destroyed || !world.scale) return;
           const rect = instance.canvas.getBoundingClientRect();
           const sx = (e.clientX - rect.left - world.x) / world.scale.x;
           const sy = (e.clientY - rect.top - world.y) / world.scale.y;
@@ -540,11 +549,6 @@ export function BattleView({ target, replayRecord, onClose }: BattleViewProps) {
               simRef.current.deployUnit(cmd.unitType, cmd.x, cmd.y);
             }
             setSquad({ ...simRef.current.remainingSquad });
-          }
-
-          if (simRef.current.slowMoTicksRemaining > 0 && simRef.current.tick % 2 === 1) {
-            simRef.current.slowMoTicksRemaining -= 1;
-            continue;
           }
 
           const events = simRef.current.step();
@@ -771,7 +775,50 @@ export function BattleView({ target, replayRecord, onClose }: BattleViewProps) {
         }
       });
 
-      return () => window.removeEventListener('resize', fitScale);
+    };
+
+    let fallbackPollTimer: number | null = null;
+
+    const applyBattleEnd = (rep: BattleReplayRecord, authStats?: any, updatedUser?: any) => {
+      if (resultModalRef.current) return;
+      if (simRef.current) simRef.current.finished = true;
+      if (authStats) {
+        setHudStats((prev) => ({
+          ...prev,
+          attackerHpPercent: authStats.attackerHpPercent ?? prev.attackerHpPercent,
+          defenderHpPercent: authStats.defenderHpPercent ?? prev.defenderHpPercent,
+          destructionPercent: authStats.destructionPercent ?? rep.destructionPercent,
+          stars: authStats.stars ?? rep.stars,
+          cityShield: authStats.cityShield ?? 0,
+          cityMaxShield: authStats.cityMaxShield ?? prev.cityMaxShield,
+          cityShieldPercent: authStats.cityShieldPercent ?? 0,
+          secondsRemaining: authStats.secondsRemaining ?? prev.secondsRemaining,
+          lootCrystals: authStats.lootEarned?.crystals ?? rep.lootCrystals,
+          lootFood: authStats.lootEarned?.food ?? rep.lootFood,
+          lootSpc: authStats.lootEarned?.spc ?? rep.lootSpc,
+        }));
+      } else {
+        setHudStats((prev) => ({
+          ...prev,
+          destructionPercent: rep.destructionPercent,
+          stars: rep.stars,
+          lootCrystals: rep.lootCrystals,
+          lootFood: rep.lootFood,
+          lootSpc: rep.lootSpc,
+        }));
+      }
+      setResultModal(rep);
+      if (rep.stars > 0) {
+        soundEngine.victory();
+        confetti({ particleCount: 70, spread: 80, origin: { y: 0.6 } });
+      } else {
+        soundEngine.defeat();
+      }
+      if (updatedUser) {
+        useGameStore.getState().setUser(updatedUser);
+      } else {
+        apiFetch('/api/me').catch(() => {});
+      }
     };
 
     if (replayRecord) {
@@ -782,7 +829,7 @@ export function BattleView({ target, replayRecord, onClose }: BattleViewProps) {
         { crystals: replayRecord.lootCrystals, food: replayRecord.lootFood, spc: replayRecord.lootSpc },
         true
       );
-    } else if (target && token) {
+    } else if (target && token && assetsReady) {
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(`${proto}//${window.location.host}/ws?token=${encodeURIComponent(token)}`);
       wsRef.current = ws;
@@ -797,32 +844,48 @@ export function BattleView({ target, replayRecord, onClose }: BattleViewProps) {
         } else if (msg.type === 'battle:started') {
           battleIdRef.current = msg.battleId;
           setSquad({ ...msg.availableSquad });
+          if (msg.user) useGameStore.getState().setUser(msg.user);
           buildSceneAndStart(msg.seed, msg.defender.buildings, msg.availableSquad, msg.lootPool, false);
+        } else if (msg.type === 'battle:deploy_ack') {
+          if (msg.remainingSquad) setSquad({ ...msg.remainingSquad });
         } else if (msg.type === 'battle:end') {
-          if (simRef.current) simRef.current.finished = true;
-          const rep = msg.replay as BattleReplayRecord;
-          setResultModal(rep);
-          if (rep.stars > 0) {
-            soundEngine.victory();
-            confetti({ particleCount: 70, spread: 80, origin: { y: 0.6 } });
-          } else {
-            soundEngine.defeat();
-          }
-          apiFetch('/api/me').catch(() => {});
+          applyBattleEnd(msg.replay as BattleReplayRecord, msg.stats, msg.user);
         }
+      };
+      ws.onclose = () => {
+        if (destroyed || !battleIdRef.current || resultModalRef.current) return;
+        const bId = battleIdRef.current;
+        fallbackPollTimer = window.setInterval(async () => {
+          if (destroyed || resultModalRef.current) {
+            if (fallbackPollTimer) clearInterval(fallbackPollTimer);
+            return;
+          }
+          try {
+            const res = await apiFetch<{ replay: BattleReplayRecord }>(`/api/battles/${bId}/replay`);
+            if (res?.replay) {
+              if (fallbackPollTimer) clearInterval(fallbackPollTimer);
+              await apiFetch('/api/me').catch(() => {});
+              applyBattleEnd(res.replay);
+            }
+          } catch {
+            // Battle still running on server; keep polling until finalized
+          }
+        }, 1500);
       };
     }
 
     return () => {
       destroyed = true;
+      for (const cleanup of cleanups) cleanup();
       if (simTimer) clearInterval(simTimer);
+      if (fallbackPollTimer) clearInterval(fallbackPollTimer);
       if (wsRef.current) {
         wsRef.current.close();
         wsRef.current = null;
       }
       if (app) app.destroy(true, { children: true });
     };
-  }, [target, replayRecord, token, assetUrls]);
+  }, [target?.id, replayRecord?.id, token, assetsReady]);
 
   const handleRetreat = () => {
     soundEngine.click();
@@ -833,12 +896,13 @@ export function BattleView({ target, replayRecord, onClose }: BattleViewProps) {
     setConfirmRetreat(true);
   };
 
-  const confirmAndRetreat = () => {
+  const confirmAndRetreat = async () => {
     soundEngine.click();
     setConfirmRetreat(false);
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: 'battle:retreat', battleId: battleIdRef.current }));
     } else {
+      await apiFetch('/api/me').catch(() => {});
       onClose();
     }
   };
@@ -860,7 +924,7 @@ export function BattleView({ target, replayRecord, onClose }: BattleViewProps) {
         <div className="flex items-center justify-between gap-1">
           <div className="flex flex-1 items-center">
             <div className="z-10 -mr-3 rounded-full sci-frame p-0.5 shrink-0">
-              <CommanderAvatar avatarId={user?.activeSkin || 'cmd_1'} size={44} />
+              <CommanderAvatar avatarId={user?.activeSkin || user?.avatarId || 'cmd_1'} size={44} />
             </div>
             <div className="h-5 flex-1 overflow-hidden rounded-r-lg border-2 border-[#1B2228] bg-[#29323C] p-0.5">
               <div

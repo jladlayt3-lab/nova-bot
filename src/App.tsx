@@ -1,4 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { TonConnectUIProvider } from '@tonconnect/ui-react';
 import React, { useEffect } from 'react';
 import { AssetGeneratorPage } from './components/AssetGeneratorPage.tsx';
 import { BaseCanvas } from './components/BaseCanvas.tsx';
@@ -7,6 +8,7 @@ import { BuildingModal } from './components/BuildingModal.tsx';
 import { GlobalHud } from './components/GlobalHud.tsx';
 import { LevelMapModal } from './components/LevelMapModal.tsx';
 import {
+  AdminDashboard,
   AdminModal,
   GlobeMenuModal,
   LeaderboardModal,
@@ -30,11 +32,13 @@ function NovaInvasionApp() {
   const modal = useGameStore((s) => s.modal);
   const activeBattleTarget = useGameStore((s) => s.activeBattleTarget);
   const toast = useGameStore((s) => s.toast);
+  const telegramGuardBlocked = useGameStore((s) => s.telegramGuardBlocked);
   const assetUrls = useGameStore((s) => s.assetUrls);
   const assetsHydrated = useGameStore((s) => s.assetsHydrated);
   const assetStudioOpen = useGameStore((s) => s.assetStudioOpen);
 
   const setSession = useGameStore((s) => s.setSession);
+  const setTelegramGuard = useGameStore((s) => s.setTelegramGuard);
   const setActiveTab = useGameStore((s) => s.setActiveTab);
   const setModal = useGameStore((s) => s.setModal);
   const exitBattle = useGameStore((s) => s.exitBattle);
@@ -71,8 +75,14 @@ function NovaInvasionApp() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ initData, ref: refParam, lang: langParam }),
     })
-      .then((r) => r.json())
-      .then((data) => {
+      .then(async (r) => ({ ok: r.ok, data: await r.json().catch(() => ({})) }))
+      .then(({ ok, data }) => {
+        const guardRequired = Boolean(data.telegramGuardRequired);
+        if (!ok || (guardRequired && !(window as any).Telegram?.WebApp?.initData)) {
+          setTelegramGuard(guardRequired, true);
+          return;
+        }
+        setTelegramGuard(guardRequired, false);
         if (data.token && data.user) {
           setSession(data.token, data.user);
           setAppLanguage(data.user.lang || 'en');
@@ -84,7 +94,7 @@ function NovaInvasionApp() {
         }
       })
       .catch(() => {});
-  }, [setSession]);
+  }, [setSession, setTelegramGuard]);
 
   // Periodic background sync
   useEffect(() => {
@@ -123,6 +133,33 @@ function NovaInvasionApp() {
     return () => window.removeEventListener('pointerdown', unlock);
   }, []);
 
+  // Telegram Guard: block external browsers when Telegram auth is enforced
+  if (telegramGuardBlocked) {
+    return (
+      <div className="flex h-full w-full flex-col items-center justify-center bg-[#0D131A] p-6 text-center text-white">
+        <div className="max-w-sm rounded-2xl border-2 border-cyan-500/60 bg-slate-900 p-6 shadow-2xl">
+          <h1 className="font-game text-xl tracking-wide text-cyan-300">
+            🔒 ACCESS DENIED. Open this app inside Telegram.
+          </h1>
+        </div>
+      </div>
+    );
+  }
+
+  // Ban Screen: render full-screen block when user is banned
+  if (user?.isBanned) {
+    return (
+      <div className="flex h-full w-full flex-col items-center justify-center bg-[#180B0E] p-6 text-center text-white">
+        <div className="max-w-sm rounded-2xl border-2 border-red-500 bg-[#2A0E14] p-7 shadow-2xl">
+          <h1 className="font-game text-3xl tracking-widest text-red-400">SYSTEM BANNED</h1>
+          <p className="mt-3 text-xs font-bold text-red-200">
+            Commander ID {user.telegramId} has been suspended by administration.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
   if (loading || !user || !assetsHydrated) {
     return (
       <div className="flex h-full w-full flex-col items-center justify-center bg-gradient-to-b from-[#2E2218] via-[#453120] to-[#1D1611] p-6 text-center">
@@ -133,6 +170,22 @@ function NovaInvasionApp() {
           Loading cached raster assets...
         </p>
       </div>
+    );
+  }
+
+  // Passwordless /admin route protected by ADMIN_TELEGRAM_ID
+  if (window.location.pathname === '/admin') {
+    return (
+      <>
+        <AdminDashboard standalone />
+        {toast && (
+          <div className="pointer-events-none fixed inset-x-0 top-6 z-[60] flex justify-center px-4">
+            <div className="rounded-xl border-2 border-[#25E6D8] bg-[#16272E]/95 px-4 py-2 font-game text-sm text-[#FFF3A8] shadow-[0_0_16px_rgba(37,230,216,0.5)]">
+              {toast}
+            </div>
+          </div>
+        )}
+      </>
     );
   }
 
@@ -196,9 +249,15 @@ function NovaInvasionApp() {
 }
 
 export default function App() {
+  const manifestUrl =
+    typeof window !== 'undefined'
+      ? `${window.location.origin}/tonconnect-manifest.json`
+      : '/tonconnect-manifest.json';
   return (
-    <QueryClientProvider client={queryClient}>
-      <NovaInvasionApp />
-    </QueryClientProvider>
+    <TonConnectUIProvider manifestUrl={manifestUrl}>
+      <QueryClientProvider client={queryClient}>
+        <NovaInvasionApp />
+      </QueryClientProvider>
+    </TonConnectUIProvider>
   );
 }

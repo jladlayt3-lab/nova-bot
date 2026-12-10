@@ -16,7 +16,6 @@ export type ActiveModal =
   | { type: 'profile' }
   | { type: 'leaderboard' }
   | { type: 'admin' }
-  | { type: 'deposit' }
   | { type: 'withdraw' }
   | { type: 'ton_connect' }
   | { type: 'replay'; replay: BattleReplayRecord };
@@ -30,6 +29,8 @@ interface GameState {
   toast: string | null;
   loading: boolean;
   maintenanceMode: boolean;
+  telegramGuardRequired: boolean;
+  telegramGuardBlocked: boolean;
 
   assetUrls: Record<string, string>;
   assetsHydrated: boolean;
@@ -44,6 +45,7 @@ interface GameState {
   showToast: (msg: string) => void;
   setLoading: (loading: boolean) => void;
   setMaintenanceMode: (m: boolean) => void;
+  setTelegramGuard: (required: boolean, blocked: boolean) => void;
 
   setAssetUrls: (urls: Record<string, string>) => void;
   setAssetUrl: (filename: string, url: string) => void;
@@ -60,12 +62,14 @@ export const useGameStore = create<GameState>((set) => ({
   toast: null,
   loading: true,
   maintenanceMode: false,
+  telegramGuardRequired: false,
+  telegramGuardBlocked: false,
 
   assetUrls: {},
   assetsHydrated: false,
   assetStudioOpen: false,
 
-  setSession: (token, user) => set({ token, user, loading: false }),
+  setSession: (token, user) => set({ token, user, loading: false, telegramGuardBlocked: false }),
   setUser: (user) => set({ user }),
   setActiveTab: (activeTab) => set({ activeTab, modal: null }),
   setModal: (modal) => set({ modal }),
@@ -79,6 +83,8 @@ export const useGameStore = create<GameState>((set) => ({
   },
   setLoading: (loading) => set({ loading }),
   setMaintenanceMode: (maintenanceMode) => set({ maintenanceMode }),
+  setTelegramGuard: (telegramGuardRequired, telegramGuardBlocked) =>
+    set({ telegramGuardRequired, telegramGuardBlocked, loading: telegramGuardBlocked ? false : undefined } as any),
 
   setAssetUrls: (assetUrls) => set({ assetUrls }),
   setAssetUrl: (filename, url) =>

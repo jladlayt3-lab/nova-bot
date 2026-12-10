@@ -166,10 +166,8 @@ export const BASE_BUILDING_LAYOUT: Array<{
   { id: 'b_food_dome', type: 'food_dome', label: 'FOOD DOME', x: 362, y: 344, radius: 24 },
   { id: 'b_housing', type: 'housing', label: 'HOUSING', x: 318, y: 418, radius: 32 },
   { id: 'b_mines', type: 'mines', label: 'MINES', x: 243, y: 476, radius: 22 },
-  // Fortified gate & twin defense turrets positioned outside the city on both sides of the gate
+  // Fortified city gate (ground units must breach the gate before entering courtyard)
   { id: 'w_gate', type: 'walls', label: 'GATE', x: 114, y: 516, radius: 24, isWall: true },
-  { id: 't_west', type: 'turrets', label: 'TURRET', x: 56, y: 528, radius: 14, isDefense: true, isGateTurret: true },
-  { id: 't_east', type: 'turrets', label: 'TURRET', x: 162, y: 576, radius: 14, isDefense: true, isGateTurret: true },
 ];
 
 export class BattleSimulation {
@@ -274,15 +272,15 @@ export class BattleSimulation {
     return x >= 28 && x <= ARENA_WIDTH - 28 && y >= 590 && y <= ARENA_HEIGHT - 84;
   }
 
-  public canDeploy(unitType: UnitType): { ok: boolean; reason?: string } {
+  public canDeploy(unitType: UnitType, bypassCooldown = false): { ok: boolean; reason?: string } {
     if (this.finished) return { ok: false, reason: 'Battle finished' };
     if ((this.remainingSquad[unitType] ?? 0) <= 0) return { ok: false, reason: 'No units left' };
-    if (this.tick - this.lastDeployTick[unitType] < 4) return { ok: false, reason: 'Cooldown' };
+    if (!bypassCooldown && this.tick - this.lastDeployTick[unitType] < 4) return { ok: false, reason: 'Cooldown' };
     return { ok: true };
   }
 
-  public deployUnit(unitType: UnitType, rawX: number, rawY: number): boolean {
-    const check = this.canDeploy(unitType);
+  public deployUnit(unitType: UnitType, rawX: number, rawY: number, bypassCooldown = false): boolean {
+    const check = this.canDeploy(unitType, bypassCooldown);
     if (!check.ok) return false;
 
     const x = Math.max(28, Math.min(ARENA_WIDTH - 28, rawX));

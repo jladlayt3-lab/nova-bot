@@ -1,4 +1,6 @@
-import React, { useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import { useTonConnectUI, useTonWallet } from '@tonconnect/ui-react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { BALANCE } from '../../packages/shared/balance.ts';
 import { shortenTonAddress } from '../../packages/shared/tonUtils.ts';
@@ -21,77 +23,183 @@ export function WalletScreen() {
   const { t } = useTranslation();
   const user = useGameStore((s) => s.user);
   const showToast = useGameStore((s) => s.showToast);
-  const [subModal, setSubModal] = useState<'none' | 'deposit' | 'withdraw' | 'connect'>('none');
-  const [tonInput, setTonInput] = useState(user?.tonAddress || '');
+  const [tonConnectUI] = useTonConnectUI();
+  const tonWallet = useTonWallet();
+
+  const [subModal, setSubModal] = useState<'none' | 'withdraw' | 'verify'>('none');
   const [wdAddress, setWdAddress] = useState(user?.tonAddress || '');
   const [wdAmount, setWdAmount] = useState('0.02');
-  const [txHash, setTxHash] = useState('');
   const [busy, setBusy] = useState(false);
+  const [awaitingVerification, setAwaitingVerification] = useState(false);
+  const [pendingTxAfterConnect, setPendingTxAfterConnect] = useState(false);
+
+  const { data: walletInfo } = useQuery({
+    queryKey: ['wallet-info', user?.id],
+    queryFn: () => apiFetch<any>('/api/wallet'),
+    enabled: Boolean(user),
+  });
+
+  const treasuryAddress = walletInfo?.treasuryAddress || '';
+  const verifyMemo = walletInfo?.verifyMemo || (user ? `verify_${user.telegramId}` : '');
+  const verifyPayloadBase64 = walletInfo?.verifyPayloadBase64 || '';
+  const verifyDeepLink = `ton://transfer/${treasuryAddress}?amount=100000000&text=${encodeURIComponent(verifyMemo)}`;
+
+  const checkAutoVerification = useCallback(async () => {
+    try {
+      const res = await apiFetch<any>('/api/wallet/check-verification', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      if (res?.verified) {
+        setAwaitingVerification(false);
+        setSubModal('none');
+        soundEngine.collect();
+        showToast('Wallet verified on-chain! Withdrawals unlocked.');
+        return true;
+      }
+    } catch {
+      // keep polling silently while waiting
+    }
+    return false;
+  }, [showToast]);
+
+  // Poll /api/wallet/check-verification while waiting for on-chain payment confirmation
+  useEffect(() => {
+    if (!awaitingVerification || user?.isWalletVerified) return;
+
+    const timer = setInterval(() => {
+      void checkAutoVerification();
+    }, 4000);
+
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void checkAutoVerification();
+      }
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
+  }, [awaitingVerification, user?.isWalletVerified, checkAutoVerification]);
+
+  // Sync TON Connect connected wallet address to server automatically
+  useEffect(() => {
+    const connectedAddr = tonWallet?.account?.address;
+    if (!user || !connectedAddr) return;
+    if (user.walletAddress === connectedAddr || user.tonAddress === connectedAddr) return;
+    apiFetch('/api/wallet/connect', {
+      method: 'POST',
+      body: JSON.stringify({ address: connectedAddr }),
+    }).catch(() => {});
+  }, [tonWallet?.account?.address, user?.id, user?.walletAddress, user?.tonAddress]);
+
+  const sendVerificationTx = useCallback(async () => {
+    if (!user) return;
+    if (!treasuryAddress || treasuryAddress.includes('xxxx')) {
+      showToast('Treasury wallet is not configured on the server yet.');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      setAwaitingVerification(true);
+      await tonConnectUI.sendTransaction({
+        validUntil: Math.floor(Date.now() / 1000) + 300,
+        messages: [
+          {
+            address: treasuryAddress,
+            amount: '100000000', // 0.1 TON (9 decimals)
+            payload: verifyPayloadBase64 || undefined,
+          },
+        ],
+      });
+      void checkAutoVerification();
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      if (!msg.toLowerCase().includes('reject') && !msg.toLowerCase().includes('cancel')) {
+        const tg = (window as any).Telegram?.WebApp;
+        if (tg?.openLink) {
+          tg.openLink(verifyDeepLink);
+        } else {
+          window.location.href = verifyDeepLink;
+        }
+      } else {
+        setAwaitingVerification(false);
+        showToast('Transaction cancelled.');
+      }
+    } finally {
+      setBusy(false);
+    }
+  }, [user, treasuryAddress, tonConnectUI, verifyPayloadBase64, verifyDeepLink, checkAutoVerification, showToast]);
+
+  // Automatically trigger 0.1 TON verify transaction as soon as TON Connect finishes connecting
+  useEffect(() => {
+    if (pendingTxAfterConnect && tonWallet) {
+      setPendingTxAfterConnect(false);
+      void sendVerificationTx();
+    }
+  }, [pendingTxAfterConnect, tonWallet, sendVerificationTx]);
 
   if (!user) return null;
 
-  const shortAddr = shortenTonAddress(user.tonAddress);
+  const shortAddr = shortenTonAddress(user.walletAddress || user.tonAddress);
 
   const handleCopyAddress = async () => {
     soundEngine.click();
-    if (!user.tonAddress) {
-      setSubModal('connect');
+    const addr = user.walletAddress || user.tonAddress;
+    if (!addr) {
+      void tonConnectUI.openModal();
       return;
     }
     try {
-      await navigator.clipboard.writeText(user.tonAddress);
+      await navigator.clipboard.writeText(addr);
       showToast('TON address copied!');
     } catch {
       showToast(shortAddr);
     }
   };
 
-  const handleConnect = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    try {
-      await apiFetch('/api/wallet/connect', {
-        method: 'POST',
-        body: JSON.stringify({ address: tonInput }),
-      });
-      soundEngine.collect();
-      showToast('TON Wallet connected!');
-      setSubModal('none');
-    } catch (err: any) {
-      showToast(err.message);
-    } finally {
-      setBusy(false);
+  const handleOneClickVerify = async () => {
+    soundEngine.click();
+    if (!treasuryAddress || treasuryAddress.includes('xxxx')) {
+      showToast('Treasury wallet is not configured on the server yet.');
+      return;
     }
-  };
-
-  const handleCheckDeposit = async () => {
-    setBusy(true);
+    if (tonConnectUI.connected && tonWallet) {
+      await sendVerificationTx();
+      return;
+    }
     try {
-      const res = await apiFetch('/api/wallet/deposit/check', {
-        method: 'POST',
-        body: JSON.stringify({ txHash: txHash || undefined }),
-      });
-      if (res.found) {
-        soundEngine.collect();
-        showToast(`Deposit confirmed: +${res.amount} SPC`);
-        setSubModal('none');
+      setPendingTxAfterConnect(true);
+      await tonConnectUI.openModal();
+    } catch {
+      setPendingTxAfterConnect(false);
+      setAwaitingVerification(true);
+      const tg = (window as any).Telegram?.WebApp;
+      if (tg?.openLink) {
+        tg.openLink(verifyDeepLink);
       } else {
-        showToast(res.message || 'No new Jetton deposit found yet');
+        window.location.href = verifyDeepLink;
       }
-    } catch (err: any) {
-      showToast(err.message);
-    } finally {
-      setBusy(false);
     }
   };
 
   const handleWithdraw = async (e: React.FormEvent) => {
     e.preventDefault();
+    const targetAddr = (user.walletAddress || user.tonAddress || wdAddress || '').trim();
+    if (!targetAddr) {
+      void tonConnectUI.openModal();
+      return;
+    }
     setBusy(true);
     try {
-      const res = await apiFetch('/api/wallet/withdraw', {
+      const res = await apiFetch('/api/withdrawals', {
         method: 'POST',
-        body: JSON.stringify({ address: wdAddress, amount: Number(wdAmount) }),
+        body: JSON.stringify({ address: targetAddr, amount: Number(wdAmount) }),
       });
       soundEngine.collect();
       showToast(`Withdrawal ${res.withdrawal.status}: ${res.withdrawal.amountSpc} SPC`);
@@ -113,32 +221,35 @@ export function WalletScreen() {
         </div>
 
         <div className="sci-plate rounded-2xl p-3 text-center">
-          <div className="font-game text-sm tracking-wider text-[#262E36]">{t('balance')}</div>
+          <div className="flex items-center justify-between">
+            <span className="font-game text-sm tracking-wider text-[#262E36]">{t('balance')}</span>
+            <span
+              className={`rounded-lg px-2 py-0.5 text-[10px] font-extrabold uppercase ${
+                user.isWalletVerified ? 'bg-emerald-700 text-white' : 'bg-amber-700 text-white'
+              }`}
+            >
+              {user.isWalletVerified ? '✓ Verified' : 'Unverified'}
+            </span>
+          </div>
           <div className="mt-1 flex items-center justify-center gap-2">
             <span className="font-game text-3xl text-white-outline font-mono-num">
               {user.spcBalance.toFixed(4)} SPC
             </span>
             <SpcCoinIcon size={32} />
           </div>
-          <div className="mt-3 grid grid-cols-2 gap-2.5">
+          <div className="mt-3">
             <button
               type="button"
               onClick={() => {
                 soundEngine.click();
-                setSubModal('deposit');
-              }}
-              className="btn-cyan rounded-xl py-2.5 font-game text-lg text-game-sm"
-            >
-              {t('deposit')}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                soundEngine.click();
-                setWdAddress(user.tonAddress || '');
+                if (!user.isWalletVerified) {
+                  setSubModal('verify');
+                  return;
+                }
+                setWdAddress(user.walletAddress || user.tonAddress || '');
                 setSubModal('withdraw');
               }}
-              className="btn-metal rounded-xl py-2.5 font-game text-lg text-game-sm"
+              className="btn-metal w-full rounded-xl py-2.5 font-game text-lg text-game-sm"
             >
               {t('withdraw')}
             </button>
@@ -150,8 +261,7 @@ export function WalletScreen() {
             type="button"
             onClick={() => {
               soundEngine.click();
-              setTonInput(user.tonAddress || '');
-              setSubModal('connect');
+              void tonConnectUI.openModal();
             }}
             className="flex-1 rounded-xl border-2 border-[#1B232B] bg-[#303E48] py-2 px-3 text-center font-mono-num text-sm font-bold text-white"
           >
@@ -159,10 +269,17 @@ export function WalletScreen() {
           </button>
           <button
             type="button"
-            onClick={handleCopyAddress}
+            onClick={() => {
+              if (user.walletAddress || user.tonAddress) {
+                void handleCopyAddress();
+              } else {
+                soundEngine.click();
+                void tonConnectUI.openModal();
+              }
+            }}
             className="btn-cyan rounded-xl px-4 py-2 font-game text-base text-game-sm shrink-0"
           >
-            {user.tonAddress ? t('copy') : 'CONNECT'}
+            {user.walletAddress || user.tonAddress ? t('copy') : 'CONNECT'}
           </button>
         </div>
 
@@ -209,64 +326,64 @@ export function WalletScreen() {
           <div className="w-full max-w-[380px] sci-frame rounded-2xl p-3">
             <div className="flex items-center justify-between pb-2">
               <h3 className="font-game text-lg text-game-title uppercase">
-                {subModal === 'connect'
-                  ? 'TON CONNECT'
-                  : subModal === 'deposit'
-                    ? 'DEPOSIT SPC JETTON'
-                    : 'WITHDRAW SPC'}
+                {subModal === 'verify' ? 'WALLET VERIFICATION' : 'WITHDRAW SPC'}
               </h3>
               <button
                 type="button"
-                onClick={() => setSubModal('none')}
+                onClick={() => {
+                  setAwaitingVerification(false);
+                  setPendingTxAfterConnect(false);
+                  setSubModal('none');
+                }}
                 className="btn-metal rounded-lg px-2.5 py-1 font-game text-xs text-white"
               >
                 CLOSE
               </button>
             </div>
 
-            {subModal === 'connect' && (
-              <form onSubmit={handleConnect} className="sci-plate rounded-xl p-3 space-y-2.5 text-slate-900">
-                <p className="text-xs font-bold">
-                  Enter your TON wallet address (UQ... / EQ...) for TON Connect 2.0 Jetton payouts:
+            {subModal === 'verify' && (
+              <div className="sci-plate rounded-xl p-4 space-y-3 text-center text-slate-900">
+                <p className="text-xs font-bold leading-relaxed text-slate-800">
+                  Verify ownership of your TON wallet with a one-time <span className="font-extrabold text-teal-900">0.1 TON</span> payment (<span className="font-mono-num">verify_{user.telegramId}</span>).
                 </p>
-                <input
-                  value={tonInput}
-                  onChange={(e) => setTonInput(e.target.value)}
-                  placeholder="UQBx..."
-                  className="w-full rounded-xl border-2 border-slate-700 bg-white px-3 py-2 font-mono-num text-xs font-bold"
-                />
-                <button type="submit" disabled={busy} className="btn-cyan w-full rounded-xl py-2.5 font-game text-sm text-game-sm">
-                  VERIFY & BIND WALLET
-                </button>
-              </form>
-            )}
 
-            {subModal === 'deposit' && (
-              <div className="sci-plate rounded-xl p-3 space-y-2.5 text-slate-900">
-                <div className="text-xs font-bold">
-                  Send SPC Jettons on TON to the treasury address with your exact Memo:
-                </div>
-                <div className="rounded-lg bg-slate-800 p-2 font-mono-num text-[11px] text-cyan-200 break-all">
-                  UQBxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx94K2
-                </div>
-                <div className="flex items-center justify-between rounded-lg bg-slate-800 px-2.5 py-2 text-xs text-white">
-                  <span className="font-bold">MEMO:</span>
-                  <span className="font-mono-num font-extrabold text-[#FFF3A8]">{user.depositMemo}</span>
-                </div>
-                <input
-                  value={txHash}
-                  onChange={(e) => setTxHash(e.target.value)}
-                  placeholder="Optional TON tx hash to verify"
-                  className="w-full rounded-xl border-2 border-slate-700 bg-white px-3 py-2 font-mono-num text-xs"
-                />
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={handleCheckDeposit}
-                  className="btn-cyan w-full rounded-xl py-2.5 font-game text-sm text-game-sm"
-                >
-                  CHECK JETTON DEPOSIT
-                </button>
+                {awaitingVerification ? (
+                  <div className="rounded-xl border-2 border-teal-700 bg-teal-950/90 p-4 text-white space-y-2">
+                    <div className="mx-auto h-7 w-7 animate-spin rounded-full border-4 border-cyan-300 border-t-transparent" />
+                    <div className="font-game text-sm text-cyan-200">
+                      Waiting for payment confirmation...
+                    </div>
+                    <p className="text-[11px] text-slate-300">
+                      Complete the 0.1 TON transfer in your wallet. Status updates automatically once confirmed.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => void checkAutoVerification()}
+                      className="btn-metal mt-1 w-full rounded-xl py-2 font-game text-xs text-white"
+                    >
+                      CHECK VERIFICATION NOW
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleOneClickVerify}
+                    className="btn-cyan w-full rounded-xl py-3 font-game text-sm text-game-sm shadow-lg"
+                  >
+                    Verify Wallet (0.1 TON)
+                  </button>
+                )}
+
+                {!awaitingVerification && treasuryAddress && !treasuryAddress.includes('xxxx') && (
+                  <a
+                    href={verifyDeepLink}
+                    onClick={() => setAwaitingVerification(true)}
+                    className="block text-[11px] font-extrabold text-teal-900 underline"
+                  >
+                    Open directly in TON Wallet
+                  </a>
+                )}
               </div>
             )}
 
@@ -275,12 +392,37 @@ export function WalletScreen() {
                 <div className="text-[11px] font-bold text-slate-700">
                   Min: {BALANCE.economy.withdrawalMinSpc} SPC · Max: {BALANCE.economy.withdrawalMaxSpc} SPC · Fee: 2%
                 </div>
-                <input
-                  value={wdAddress}
-                  onChange={(e) => setWdAddress(e.target.value)}
-                  placeholder="Destination TON Address (UQ...)"
-                  className="w-full rounded-xl border-2 border-slate-700 bg-white px-3 py-2 font-mono-num text-xs font-bold"
-                />
+                <div className="flex items-center justify-between rounded-xl border-2 border-slate-700 bg-slate-800 px-3 py-2 text-white">
+                  <div className="min-w-0">
+                    <div className="text-[10px] font-bold uppercase text-cyan-300">Verified TON Wallet</div>
+                    <div className="font-mono-num text-xs font-bold truncate">
+                      {shortenTonAddress(user.walletAddress || user.tonAddress || wdAddress)}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void tonConnectUI.openModal()}
+                    className="rounded-lg bg-slate-700 px-2.5 py-1 text-[10px] font-bold text-cyan-200 hover:bg-slate-600 shrink-0"
+                  >
+                    CHANGE
+                  </button>
+                </div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {[
+                    { label: 'MIN', val: BALANCE.economy.withdrawalMinSpc },
+                    { label: '50%', val: Number(Math.max(BALANCE.economy.withdrawalMinSpc, user.spcBalance * 0.5).toFixed(4)) },
+                    { label: 'MAX', val: Number(Math.min(BALANCE.economy.withdrawalMaxSpc, user.spcBalance).toFixed(4)) },
+                  ].map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() => setWdAmount(String(preset.val))}
+                      className="rounded-lg border border-slate-600 bg-slate-700 py-1 font-mono-num text-[11px] font-bold text-white hover:bg-slate-600"
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
                 <input
                   type="number"
                   step="0.001"

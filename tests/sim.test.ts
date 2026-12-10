@@ -83,21 +83,13 @@ test('City Shield absorbs siege damage before interior buildings take damage, th
   );
 });
 
-test('Gate turrets spawn from Level 1, fire until gate breaks, and are destroyed along with the gate', () => {
+test('Ground troops destroy city gate before entering interior while aircraft fly over directly', () => {
   const groundOnlySim = new BattleSimulation({
     seed: 555111,
     defenderBuildings: { ...sampleBuildings, walls: 0, turrets: 0 },
     availableSquad: { trooper: 10, mech: 2, tank: 2, drone: 0 },
     lootPool: { crystals: 800, food: 600, spc: 0.008 },
   });
-
-  const turretsAtStart = groundOnlySim.buildings.filter((b) => b.isGateTurret);
-  assert.equal(turretsAtStart.length, 2, 'Two gate turrets spawn in every city from level 1');
-  const startGate = groundOnlySim.buildings.find((b) => b.isWall)!;
-  const tWest = turretsAtStart.find((t) => t.id === 't_west')!;
-  const tEast = turretsAtStart.find((t) => t.id === 't_east')!;
-  assert.ok(tWest.x < startGate.x && tWest.y > startGate.y, 'West turret is outside on the left side of the gate');
-  assert.ok(tEast.x > startGate.x && tEast.y > startGate.y, 'East turret is outside on the right side of the gate');
 
   groundOnlySim.deployUnit('tank', 120, 620);
   groundOnlySim.deployUnit('tank', 150, 620);
@@ -106,36 +98,26 @@ test('Gate turrets spawn from Level 1, fire until gate breaks, and are destroyed
   let interiorDamagedBeforeGateBroken = false;
   let gateDestroyed = false;
   let gateBreakEventSeen = false;
-  let turretsDestroyedWithGate = false;
-  let turretFiredLaser = false;
 
   for (let i = 0; i < 650 && !groundOnlySim.finished; i++) {
     const events = groundOnlySim.step();
-    if (events.some((e) => e.type === 'muzzle' && e.kind === 'laser_red')) {
-      turretFiredLaser = true;
-    }
     if (events.some((e) => e.type === 'building_destroyed' && e.buildingId === 'w_gate')) {
       gateBreakEventSeen = true;
     }
     const gate = groundOnlySim.buildings.find((b) => b.isWall)!;
     if (!gate.destroyed) {
-      if (groundOnlySim.buildings.some((b) => !b.isWall && !b.isGateTurret && b.hp < b.maxHp)) {
+      if (groundOnlySim.buildings.some((b) => !b.isWall && b.hp < b.maxHp)) {
         interiorDamagedBeforeGateBroken = true;
       }
     } else {
       gateDestroyed = true;
-      if (groundOnlySim.buildings.filter((b) => b.isGateTurret).every((t) => t.destroyed)) {
-        turretsDestroyedWithGate = true;
-      }
     }
   }
 
-  assert.ok(turretFiredLaser, 'Gate turrets fire at attackers while gate stands');
   assert.equal(interiorDamagedBeforeGateBroken, false, 'Ground troops cannot damage interior buildings before destroying the gate');
   assert.ok(gateDestroyed && gateBreakEventSeen, 'Ground troops breach the city gate and emit gate break event');
-  assert.ok(turretsDestroyedWithGate, 'Both gate turrets are destroyed automatically along with the gate');
   assert.ok(
-    groundOnlySim.buildings.some((b) => !b.isWall && !b.isGateTurret && b.hp < b.maxHp),
+    groundOnlySim.buildings.some((b) => !b.isWall && b.hp < b.maxHp),
     'Ground troops enter city and attack interior buildings after gate destruction'
   );
 
@@ -154,7 +136,7 @@ test('Gate turrets spawn from Level 1, fire until gate breaks, and are destroyed
   const airGate = airSim.buildings.find((b) => b.isWall)!;
   assert.equal(airGate.hp, airGate.maxHp, 'Aircraft do not waste fire on the gate');
   assert.ok(
-    airSim.buildings.some((b) => !b.isWall && !b.isGateTurret && b.hp < b.maxHp),
+    airSim.buildings.some((b) => !b.isWall && b.hp < b.maxHp),
     'Aircraft fly over the gate and attack interior buildings directly'
   );
 });

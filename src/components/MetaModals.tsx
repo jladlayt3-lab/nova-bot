@@ -6,7 +6,10 @@ import type { SupportedLang } from '../../packages/shared/types.ts';
 import { setAppLanguage } from '../i18n/index.ts';
 import { apiFetch, useGameStore } from '../store/gameStore.ts';
 import { soundEngine } from '../utils/audio.ts';
+import { AdminDashboard } from './AdminDashboard.tsx';
 import { CommanderAvatar, RasterAsset, SpcCoinIcon } from './GameArt.tsx';
+
+export { AdminDashboard };
 
 export function GlobeMenuModal() {
   const { t } = useTranslation();
@@ -151,7 +154,7 @@ export function GlobeMenuModal() {
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-2">
+          <div className={user.isAdmin ? 'grid grid-cols-2 gap-2' : 'grid grid-cols-1 gap-2'}>
             <button
               type="button"
               onClick={() => {
@@ -163,16 +166,18 @@ export function GlobeMenuModal() {
             >
               ASSET GENERATOR
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                soundEngine.click();
-                setModal({ type: 'admin' });
-              }}
-              className="btn-metal rounded-xl py-2 font-game text-xs text-amber-200"
-            >
-              {t('admin')}
-            </button>
+            {user.isAdmin && (
+              <button
+                type="button"
+                onClick={() => {
+                  soundEngine.click();
+                  setModal({ type: 'admin' });
+                }}
+                className="btn-metal rounded-xl py-2 font-game text-xs text-amber-200"
+              >
+                {t('admin')}
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -187,11 +192,15 @@ export function ProfileModal() {
 
   if (!user) return null;
   const league = getLeagueForTrophies(user.trophies);
+  const currentAvatar = user.activeSkin || user.avatarId || 'cmd_1';
 
   const selectSkin = async (skin: string) => {
     soundEngine.click();
     try {
-      await apiFetch('/api/settings', { method: 'POST', body: JSON.stringify({ avatarId: skin }) });
+      await apiFetch('/api/settings', {
+        method: 'POST',
+        body: JSON.stringify({ avatarId: skin, activeSkin: skin }),
+      });
       showToast('Commander appearance updated!');
     } catch (e: any) {
       showToast(e.message);
@@ -207,7 +216,7 @@ export function ProfileModal() {
         </div>
         <div className="sci-plate rounded-xl p-3 space-y-3 text-slate-900">
           <div className="flex items-center gap-3">
-            <CommanderAvatar avatarId={user.avatarId} size={64} />
+            <CommanderAvatar avatarId={currentAvatar} size={64} />
             <div>
               <div className="font-game text-xl text-slate-900">{user.username}</div>
               <div className="font-mono-num text-xs font-bold text-slate-700">ID: {user.telegramId}</div>
@@ -226,8 +235,10 @@ export function ProfileModal() {
                   key={skin}
                   type="button"
                   onClick={() => selectSkin(skin)}
-                  className={`rounded-full p-0.5 border-2 ${
-                    user.avatarId === skin ? 'border-[#25E6D8] scale-105' : 'border-slate-600'
+                  className={`rounded-full p-0.5 border-2 transition-transform ${
+                    currentAvatar === skin
+                      ? 'border-[#25E6D8] scale-110 shadow-[0_0_12px_rgba(37,230,216,0.75)]'
+                      : 'border-slate-600 opacity-85 hover:opacity-100'
                   }`}
                 >
                   <CommanderAvatar avatarId={skin} size={46} />
@@ -235,6 +246,18 @@ export function ProfileModal() {
               ))}
             </div>
           </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              soundEngine.click();
+              setModal({ type: 'leaderboard' });
+            }}
+            className="btn-cyan flex w-full items-center justify-center gap-2 rounded-xl py-2.5 font-game text-sm text-game-sm"
+          >
+            <RasterAsset filename="icon_trophy.png" alt="Leaderboard" size={18} />
+            <span>LEADERBOARD (TOP 50)</span>
+          </button>
         </div>
       </div>
     </div>
@@ -243,35 +266,65 @@ export function ProfileModal() {
 
 export function LeaderboardModal() {
   const setModal = useGameStore((s) => s.setModal);
-  const { data } = useQuery({
+  const { data, isLoading } = useQuery({
     queryKey: ['leaderboard'],
     queryFn: () => apiFetch<{ leaderboard: any[] }>('/api/leaderboard'),
   });
 
+  const rows = data?.leaderboard || [];
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-3 backdrop-blur-sm">
-      <div className="w-full max-w-[400px] sci-frame rounded-2xl p-3">
+      <div className="w-full max-w-[420px] sci-frame rounded-2xl p-3">
         <div className="flex items-center justify-between pb-2">
-          <h2 className="font-game text-xl text-game-title">SECTOR LEADERBOARD</h2>
-          <button type="button" onClick={() => setModal(null)} className="btn-metal rounded-xl px-3 py-1 font-game text-xs text-white">CLOSE</button>
+          <h2 className="font-game text-xl text-game-title">TOP 50 LEADERBOARD</h2>
+          <button
+            type="button"
+            onClick={() => {
+              soundEngine.click();
+              setModal(null);
+            }}
+            className="btn-metal rounded-xl px-3 py-1 font-game text-xs text-white"
+          >
+            CLOSE
+          </button>
         </div>
-        <div className="sci-plate rounded-xl p-2.5 space-y-2 max-h-[65vh] overflow-y-auto no-scrollbar">
-          {(data?.leaderboard || []).map((row) => (
-            <div key={row.telegramId} className="flex items-center justify-between rounded-xl bg-[#D8CBB4] px-2.5 py-2 border border-slate-500">
-              <div className="flex items-center gap-2">
-                <span className="font-game text-lg text-game-sm w-7 text-center">#{row.rank}</span>
-                <CommanderAvatar avatarId={row.avatarId} size={36} />
-                <div>
-                  <div className="text-xs font-extrabold text-slate-900">{row.username}</div>
-                  <div className="font-mono-num text-[10px] font-bold text-slate-700">PWR {row.power.toLocaleString()}</div>
+        <div className="sci-plate rounded-xl p-2.5 space-y-2 max-h-[68vh] overflow-y-auto no-scrollbar">
+          {isLoading ? (
+            <div className="py-6 text-center text-xs font-bold text-slate-700">
+              Loading Top 50 commanders...
+            </div>
+          ) : rows.length === 0 ? (
+            <div className="py-6 text-center text-xs font-bold text-slate-700">
+              No ranked commanders yet.
+            </div>
+          ) : (
+            rows.map((row) => (
+              <div
+                key={row.telegramId}
+                className="flex items-center justify-between gap-2 rounded-xl bg-[#D8CBB4] px-2.5 py-2 border border-slate-500"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="font-game text-base text-game-sm w-8 text-center shrink-0">
+                    #{row.rank}
+                  </span>
+                  <CommanderAvatar avatarId={row.avatarId} size={36} />
+                  <div className="min-w-0">
+                    <div className="text-xs font-extrabold text-slate-900 truncate">
+                      {row.username}
+                    </div>
+                    <div className="font-mono-num text-[10px] font-bold text-slate-700">
+                      PWR {Number(row.power || 0).toLocaleString()} · {row.trophies} 🏆
+                    </div>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1 font-mono-num text-xs font-extrabold text-teal-950 shrink-0">
+                  <SpcCoinIcon size={15} />
+                  <span>{Number(row.spcBalance || 0).toFixed(4)} SPC</span>
                 </div>
               </div>
-              <div className="flex items-center gap-1 font-mono-num text-xs font-extrabold text-teal-950">
-                <RasterAsset filename="icon_trophy.png" alt="Trophies" size={14} />
-                <span>{row.trophies}</span>
-              </div>
-            </div>
-          ))}
+            ))
+          )}
         </div>
       </div>
     </div>
@@ -280,159 +333,5 @@ export function LeaderboardModal() {
 
 export function AdminModal() {
   const setModal = useGameStore((s) => s.setModal);
-  const showToast = useGameStore((s) => s.showToast);
-  const [adminToken, setAdminToken] = useState<string | null>(null);
-  const [password, setPassword] = useState('');
-  const [broadcastMsg, setBroadcastMsg] = useState('');
-
-  const { data: statusData } = useQuery({
-    queryKey: ['admin-auth-status'],
-    queryFn: () => fetch('/api/admin/auth/status').then((r) => r.json()),
-  });
-
-  const { data: overview, refetch } = useQuery({
-    queryKey: ['admin-overview', adminToken],
-    queryFn: async () => {
-      const r = await fetch('/api/admin/overview', {
-        headers: { Authorization: `Bearer ${adminToken}` },
-      });
-      if (!r.ok) throw new Error('Unauthorized');
-      return r.json();
-    },
-    enabled: Boolean(adminToken),
-  });
-
-  const handleAuth = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const url = statusData?.configured ? '/api/admin/auth/login' : '/api/admin/auth/claim';
-    const r = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ password }),
-    });
-    const d = await r.json();
-    if (!r.ok) {
-      showToast(d.error || 'Auth failed');
-      return;
-    }
-    setAdminToken(d.adminToken);
-  };
-
-  const adminPost = async (path: string, body: any) => {
-    await fetch(path, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
-      body: JSON.stringify(body),
-    });
-    refetch();
-  };
-
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-3 backdrop-blur-sm">
-      <div className="flex w-full max-w-[440px] max-h-[88vh] flex-col sci-frame rounded-2xl p-3">
-        <div className="flex items-center justify-between pb-2">
-          <h2 className="font-game text-xl text-game-title">ADMIN OPS CONSOLE</h2>
-          <button type="button" onClick={() => setModal(null)} className="btn-metal rounded-xl px-3 py-1 font-game text-xs text-white">CLOSE</button>
-        </div>
-
-        <div className="sci-plate flex-1 overflow-y-auto rounded-xl p-3 text-slate-900 space-y-3 no-scrollbar">
-          {!adminToken ? (
-            <form onSubmit={handleAuth} className="space-y-2.5">
-              <p className="text-xs font-bold">
-                {statusData?.configured
-                  ? 'Enter Admin Passcode to unlock Ops Console:'
-                  : 'First-Run Setup: Claim your Admin Passcode (min 6 chars):'}
-              </p>
-              <input
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="Admin passcode..."
-                className="w-full rounded-xl border-2 border-slate-700 bg-white px-3 py-2 text-xs font-bold"
-              />
-              <button type="submit" className="btn-cyan w-full rounded-xl py-2 font-game text-sm text-game-sm">
-                {statusData?.configured ? 'UNLOCK CONSOLE' : 'CLAIM & UNLOCK'}
-              </button>
-            </form>
-          ) : overview ? (
-            <>
-              <div className="grid grid-cols-3 gap-1.5 text-center">
-                <div className="rounded-lg bg-slate-800 p-2 text-white">
-                  <div className="text-[10px] text-slate-400">PLAYERS</div>
-                  <div className="font-mono-num text-sm font-bold">{overview.totalUsers}</div>
-                </div>
-                <div className="rounded-lg bg-slate-800 p-2 text-white">
-                  <div className="text-[10px] text-slate-400">SPC TODAY</div>
-                  <div className="font-mono-num text-sm font-bold text-cyan-300">{overview.spcEmittedToday}</div>
-                </div>
-                <div className="rounded-lg bg-slate-800 p-2 text-white">
-                  <div className="text-[10px] text-slate-400">PENDING WD</div>
-                  <div className="font-mono-num text-sm font-bold text-amber-300">{overview.pendingWithdrawals}</div>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap gap-1.5 text-xs">
-                <button
-                  type="button"
-                  onClick={() => adminPost('/api/admin/flags', { doubleMiningActive: !overview.doubleMiningActive })}
-                  className={`rounded-lg px-2.5 py-1.5 font-bold text-white ${overview.doubleMiningActive ? 'bg-emerald-700' : 'bg-slate-600'}`}
-                >
-                  2x Mining: {overview.doubleMiningActive ? 'ON' : 'OFF'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => adminPost('/api/admin/flags', { killSwitchSpc: !overview.killSwitchSpc })}
-                  className={`rounded-lg px-2.5 py-1.5 font-bold text-white ${overview.killSwitchSpc ? 'bg-red-700' : 'bg-slate-600'}`}
-                >
-                  SPC Kill-Switch: {overview.killSwitchSpc ? 'ON' : 'OFF'}
-                </button>
-              </div>
-
-              <div>
-                <div className="text-xs font-extrabold mb-1">Withdrawal Queue</div>
-                <div className="space-y-1.5">
-                  {overview.withdrawals.slice(0, 6).map((w: any) => (
-                    <div key={w.id} className="flex items-center justify-between rounded-lg bg-[#D8CBB4] p-2 border border-slate-500 text-xs">
-                      <div>
-                        <div className="font-mono-num font-bold">ID {w.telegramId} · {w.amountSpc} SPC</div>
-                        <div className="text-[10px] font-bold text-slate-700">{w.status}</div>
-                      </div>
-                      {w.status !== 'CONFIRMED' && w.status !== 'REJECTED' && (
-                        <div className="flex gap-1">
-                          <button type="button" onClick={() => adminPost(`/api/admin/withdrawals/${w.id}`, { action: 'SENT' })} className="rounded bg-emerald-700 px-2 py-1 text-[10px] font-bold text-white">PAY</button>
-                          <button type="button" onClick={() => adminPost(`/api/admin/withdrawals/${w.id}`, { action: 'REJECT' })} className="rounded bg-red-700 px-2 py-1 text-[10px] font-bold text-white">REJECT</button>
-                        </div>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              <div className="flex gap-1.5">
-                <input
-                  value={broadcastMsg}
-                  onChange={(e) => setBroadcastMsg(e.target.value)}
-                  placeholder="Bot broadcast message..."
-                  className="flex-1 rounded-lg border border-slate-600 bg-white px-2.5 py-1.5 text-xs"
-                />
-                <button
-                  type="button"
-                  onClick={() => {
-                    adminPost('/api/admin/broadcast', { segment: 'ALL', message: broadcastMsg });
-                    setBroadcastMsg('');
-                    showToast('Broadcast queued!');
-                  }}
-                  className="btn-cyan rounded-lg px-3 py-1 font-game text-xs text-game-sm"
-                >
-                  SEND
-                </button>
-              </div>
-            </>
-          ) : (
-            <div className="text-center text-xs font-bold">Loading Ops data...</div>
-          )}
-        </div>
-      </div>
-    </div>
-  );
+  return <AdminDashboard onClose={() => setModal(null)} />;
 }

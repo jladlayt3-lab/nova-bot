@@ -66,13 +66,13 @@ export interface LedgerEntryDTO {
     | 'RAID_REWARD'
     | 'MINE_OUTPUT'
     | 'WITHDRAW'
-    | 'DEPOSIT'
+    | 'WALLET_VERIFY'
     | 'REFERRAL'
     | 'QUEST'
     | 'PURCHASE'
     | 'REFUND'
     | 'ADMIN_ADJUST';
-  currency: 'SPC' | 'CRYSTALS' | 'FOOD' | 'GEMS';
+  currency: 'SPC' | 'TON' | 'CRYSTALS' | 'FOOD' | 'GEMS';
   amount: number;
   balanceAfter: number;
   status: 'CONFIRMED' | 'PENDING' | 'APPROVED' | 'SENT' | 'REJECTED';
@@ -89,6 +89,7 @@ export interface ReferralFriendDTO {
   earnedSpc: number;
   tier: 1 | 2;
   qualified: boolean;
+  isWalletVerified?: boolean;
   joinedAt: number;
 }
 
@@ -151,12 +152,17 @@ export interface PlayerProfileDTO {
   maxEnergy: number;
   energyUpdatedAt: number;
   spcBalance: number;
+  tonBalance: number;
   gems: number;
   trophies: number;
   power: number;
   shieldUntil: number | null;
   tonAddress: string | null;
-  depositMemo: string;
+  walletAddress?: string | null;
+  isWalletVerified: boolean;
+  isBanned: boolean;
+  isAdmin?: boolean;
+  referrerId?: string | null;
   dailyStreak: number;
   streakClaimedToday: boolean;
   buildersTotal: number;
@@ -175,6 +181,7 @@ export interface PlayerProfileDTO {
     totalFriends: number;
     totalEarnedCrystals: number;
     totalEarnedSpc: number;
+    referralPercentage?: number;
     friends: ReferralFriendDTO[];
   };
   ledger: LedgerEntryDTO[];

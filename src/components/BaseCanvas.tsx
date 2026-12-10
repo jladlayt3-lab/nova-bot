@@ -27,7 +27,6 @@ const CORE_LAYOUT: BuildingLayoutDef[] = [
 
 const EXPANSION_PLOTS: Array<{ type: BuildingType; label: string; x: number; y: number; size: number; reqBase: number; labelOffsetY: number }> = [
   { type: 'walls', label: 'GATE WALL', x: 114, y: 516, size: 46, reqBase: 2, labelOffsetY: -26 },
-  { type: 'turrets', label: 'TURRET', x: 56, y: 528, size: 32, reqBase: 1, labelOffsetY: -24 },
   { type: 'shield_gen', label: 'SHIELD GEN', x: 74, y: 316, size: 42, reqBase: 4, labelOffsetY: -26 },
 ];
 
@@ -47,6 +46,7 @@ export function BaseCanvas({ blurred = false }: { blurred?: boolean }) {
 
     let destroyed = false;
     let app: PIXI.Application | null = null;
+    const cleanups: Array<() => void> = [];
     const world = new PIXI.Container();
     const buildingContainers = new Map<BuildingType, PIXI.Container>();
     const buildingSprites = new Map<BuildingType, PIXI.Sprite>();
@@ -89,6 +89,7 @@ export function BaseCanvas({ blurred = false }: { blurred?: boolean }) {
         return Math.max(w / BASE_W, h / BASE_H);
       };
       const clampWorldPosition = () => {
+        if (destroyed || world.destroyed || !world.scale) return;
         const w = host.clientWidth || 420;
         const h = host.clientHeight || 740;
         // Lock horizontal position centered so left/right finger swipes never shift the cityscape sideways
@@ -98,6 +99,7 @@ export function BaseCanvas({ blurred = false }: { blurred?: boolean }) {
         world.y = Math.max(minY, Math.min(maxY, world.y));
       };
       const fitScale = () => {
+        if (destroyed || world.destroyed || !world.scale) return;
         const s = getMinScale();
         world.scale.set(s);
         const h = host.clientHeight || 740;
@@ -106,41 +108,47 @@ export function BaseCanvas({ blurred = false }: { blurred?: boolean }) {
       };
       fitScale();
       window.addEventListener('resize', fitScale);
+      cleanups.push(() => window.removeEventListener('resize', fitScale));
 
       // Vertical-only clamped pan / zoom (no left-right drift on touch swipe)
       let dragging = false;
       let startY = 0;
       let moved = false;
-      instance.canvas.addEventListener('pointerdown', (e) => {
+      const onPointerDown = (e: PointerEvent) => {
+        if (destroyed || world.destroyed) return;
         dragging = true;
         moved = false;
         startY = e.clientY - world.y;
-      });
-      window.addEventListener('pointermove', (e) => {
-        if (!dragging) return;
+      };
+      const onPointerMove = (e: PointerEvent) => {
+        if (!dragging || destroyed || world.destroyed) return;
         const ny = e.clientY - startY;
         if (Math.abs(ny - world.y) > 4) moved = true;
         world.y = ny;
         clampWorldPosition();
-      });
-      window.addEventListener('pointerup', () => {
+      };
+      const onPointerUp = () => {
         dragging = false;
+      };
+      const onWheel = (e: WheelEvent) => {
+        if (destroyed || world.destroyed || !world.scale) return;
+        e.preventDefault();
+        const factor = e.deltaY < 0 ? 1.07 : 0.93;
+        const minScale = getMinScale();
+        const nextScale = Math.max(minScale, Math.min(1.75, world.scale.x * factor));
+        world.scale.set(nextScale);
+        clampWorldPosition();
+      };
+      instance.canvas.addEventListener('pointerdown', onPointerDown);
+      window.addEventListener('pointermove', onPointerMove);
+      window.addEventListener('pointerup', onPointerUp);
+      window.addEventListener('pointercancel', onPointerUp);
+      instance.canvas.addEventListener('wheel', onWheel, { passive: false });
+      cleanups.push(() => {
+        window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('pointerup', onPointerUp);
+        window.removeEventListener('pointercancel', onPointerUp);
       });
-      window.addEventListener('pointercancel', () => {
-        dragging = false;
-      });
-      instance.canvas.addEventListener(
-        'wheel',
-        (e) => {
-          e.preventDefault();
-          const factor = e.deltaY < 0 ? 1.07 : 0.93;
-          const minScale = getMinScale();
-          const nextScale = Math.max(minScale, Math.min(1.75, world.scale.x * factor));
-          world.scale.set(nextScale);
-          clampWorldPosition();
-        },
-        { passive: false }
-      );
 
       // 1. Full Raster Base Background (bg_base_map.png)
       const bgTex = await loadTex('bg_base_map.png');
@@ -151,20 +159,18 @@ export function BaseCanvas({ blurred = false }: { blurred?: boolean }) {
 
       const scaffoldTex = await loadTex('prop_scaffold.png');
 
-      // 2. Expansion Buildings (clean hotspots, outside flanking gate turrets from Lv.1)
+      // 2. Expansion Buildings (clean hotspots)
       for (const plot of EXPANSION_PLOTS) {
         const bState = userRef.current?.buildings.find((b) => b.type === plot.type);
-        const unlocked = plot.type === 'turrets' ? true : Boolean(bState?.unlocked);
+        const unlocked = Boolean(bState?.unlocked);
         const c = new PIXI.Container();
         c.x = plot.x;
         c.y = plot.y;
         c.eventMode = 'static';
         c.cursor = 'pointer';
-        if (plot.type !== 'turrets') {
-          c.hitArea = new PIXI.Circle(0, 0, Math.max(26, plot.size * 0.6));
-        }
+        c.hitArea = new PIXI.Circle(0, 0, Math.max(26, plot.size * 0.6));
 
-        const tex = await loadTex(plot.type === 'turrets' ? 'spr_turret_gun.png' : `bld_${plot.type}.png`);
+        const tex = await loadTex(`bld_${plot.type}.png`);
         const sp = new PIXI.Sprite(tex);
         sp.anchor.set(0.5);
         sp.width = plot.size;
@@ -176,19 +182,6 @@ export function BaseCanvas({ blurred = false }: { blurred?: boolean }) {
           sp.alpha = unlocked ? 1 : 0.01;
         }
         c.addChild(sp);
-
-        // Twin turret outside the city wall flanking the right side of the gate (162, 576)
-        if (plot.type === 'turrets') {
-          const spRight = new PIXI.Sprite(tex);
-          spRight.anchor.set(0.5);
-          spRight.width = plot.size;
-          spRight.height = plot.size;
-          spRight.scale.x = -Math.abs(spRight.scale.x);
-          spRight.x = 106; // 56 + 106 = 162
-          spRight.y = 48; // 528 + 48 = 576
-          spRight.alpha = 1;
-          c.addChild(spRight);
-        }
 
         const scaf = new PIXI.Sprite(scaffoldTex);
         scaf.anchor.set(0.5);
@@ -300,9 +293,7 @@ export function BaseCanvas({ blurred = false }: { blurred?: boolean }) {
         const dt = ticker.deltaMS / 1000;
         tSec += dt;
 
-        // Ambient building life
-        const foodSp = buildingSprites.get('food_dome');
-        if (foodSp) foodSp.scale.y = (74 / foodSp.texture.height) * (1 + Math.sin(tSec * 2.5) * 0.015);
+        // Ambient building life (food building stays static per user preference)
         const hospSp = buildingSprites.get('hospital');
         if (hospSp) hospSp.alpha = 0.94 + Math.sin(tSec * 3) * 0.06;
 
@@ -325,13 +316,13 @@ export function BaseCanvas({ blurred = false }: { blurred?: boolean }) {
         }
       });
 
-      return () => window.removeEventListener('resize', fitScale);
     };
 
     initPixi();
 
     return () => {
       destroyed = true;
+      for (const cleanup of cleanups) cleanup();
       if (app) app.destroy(true, { children: true });
     };
   }, [assetUrls, setModal, t]);

@@ -80,6 +80,7 @@ export function WarScreen() {
                   </div>
                   <div className="text-[10px] font-bold text-slate-700 truncate">
                     {target.username} · +{target.lootPreview.spc} SPC
+                    {target.shieldUntil && target.shieldUntil > Date.now() ? ' · 🛡️ SHIELD' : ''}
                   </div>
                 </div>
               </div>

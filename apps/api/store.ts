@@ -2,6 +2,12 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import {
+  creditPgReferralCommission,
+  markPgWalletVerified,
+  recordPgUserRegistration,
+  setPgUserBanned,
+} from './db.ts';
+import {
   BALANCE,
   calculatePlayerPower,
   getBuildingLevelSpec,
@@ -77,7 +83,24 @@ interface PersistedState {
   doubleMiningActive: boolean;
   globalSpcEmittedToday: number;
   balanceVersion: number;
-  adminPasswordHash: string | null;
+  referralPercentage?: number;
+  processedVerifyTxHashes?: string[];
+}
+
+export function getTreasuryWalletAddress(): string {
+  return (
+    process.env.TREASURY_WALLET_ADDRESS ||
+    process.env.HOT_WALLET_ADDRESS ||
+    ''
+  ).trim();
+}
+
+export function isTelegramAdmin(tgId: string): boolean {
+  const configured = (process.env.ADMIN_TELEGRAM_ID || '').trim();
+  if (configured) {
+    return tgId === configured;
+  }
+  return tgId === '749208573';
 }
 
 const DEFAULT_CORE_BUILDINGS: BuildingType[] = [
@@ -92,12 +115,12 @@ const DEFAULT_CORE_BUILDINGS: BuildingType[] = [
 
 const EXPANSION_BUILDINGS: Array<{ type: BuildingType; unlockBaseLevel: number }> = [
   { type: 'walls', unlockBaseLevel: 2 },
-  { type: 'turrets', unlockBaseLevel: 1 },
   { type: 'shield_gen', unlockBaseLevel: 4 },
 ];
 
 const VALID_BUILDINGS = new Set<string>([...DEFAULT_CORE_BUILDINGS, ...EXPANSION_BUILDINGS.map((e) => e.type)]);
 const VALID_LANGS = new Set<string>(['en', 'ru', 'es', 'tr']);
+const VALID_SKINS = new Set<string>(['cmd_1', 'cmd_2', 'cmd_3', 'cmd_4', 'cmd_5', 'alien_1']);
 
 function createDefaultQuests(): QuestState[] {
   return [
@@ -242,12 +265,17 @@ function buildSeedState(): PersistedState {
     maxEnergy: 10,
     energyUpdatedAt: now,
     spcBalance: 0.0428,
+    tonBalance: 0.15,
     gems: 85,
     trophies: 1120,
     power: 24600,
     shieldUntil: null,
     tonAddress: 'UQBxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx94K2',
-    depositMemo: 'NV-749208573',
+    walletAddress: 'UQBxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx94K2',
+    isWalletVerified: false,
+    isBanned: false,
+    isAdmin: isTelegramAdmin(demoId),
+    referrerId: null,
     dailyStreak: 3,
     streakClaimedToday: false,
     buildersTotal: 2,
@@ -258,14 +286,14 @@ function buildSeedState(): PersistedState {
     trainingQueue: [],
     quests: createDefaultQuests(),
     referrals: {
-      inviteLink: `t.me/spacearmy_bot?start=${demoId}`,
-      totalFriends: 12,
-      totalEarnedCrystals: 1450,
-      totalEarnedSpc: 0.0145,
+      inviteLink: `t.me/spacearmy_bot?start=ref_${demoId}`,
+      totalFriends: 3,
+      totalEarnedCrystals: 650,
+      totalEarnedSpc: 0.0065,
       friends: [
-        { telegramId: '583920114', username: 'Kaelen', avatarId: 'cmd_1', earnedCrystals: 250, earnedSpc: 0.0025, tier: 1, qualified: true, joinedAt: now - 86400000 * 5 },
-        { telegramId: '619044821', username: 'OrinX', avatarId: 'cmd_3', earnedCrystals: 250, earnedSpc: 0.0025, tier: 1, qualified: true, joinedAt: now - 86400000 * 3 },
-        { telegramId: '804112935', username: 'Trooper7', avatarId: 'cmd_4', earnedCrystals: 150, earnedSpc: 0.0015, tier: 1, qualified: true, joinedAt: now - 86400000 * 1 },
+        { telegramId: '583920114', username: 'Kaelen', avatarId: 'cmd_1', earnedCrystals: 250, earnedSpc: 0.0025, tier: 1, qualified: true, isWalletVerified: true, joinedAt: now - 86400000 * 5 },
+        { telegramId: '619044821', username: 'OrinX', avatarId: 'cmd_3', earnedCrystals: 250, earnedSpc: 0.0025, tier: 1, qualified: true, isWalletVerified: true, joinedAt: now - 86400000 * 3 },
+        { telegramId: '804112935', username: 'Trooper7', avatarId: 'cmd_4', earnedCrystals: 150, earnedSpc: 0.0015, tier: 1, qualified: false, isWalletVerified: false, joinedAt: now - 86400000 * 1 },
       ],
     },
     ledger: [
@@ -348,11 +376,13 @@ function buildSeedState(): PersistedState {
       crystals: 1800 + r.baseLvl * 650,
       food: 1200 + r.baseLvl * 450,
       spcBalance: Number((0.02 + r.baseLvl * 0.008).toFixed(4)),
+      tonBalance: Number((0.05 + r.baseLvl * 0.04).toFixed(4)),
       trophies: r.trophies,
       power: r.power,
       shieldUntil: null,
-      tonAddress: null,
-      depositMemo: `NV-${r.tg}`,
+      tonAddress: `EQC${r.tg.padEnd(41, 'x')}9K2`,
+      walletAddress: `EQC${r.tg.padEnd(41, 'x')}9K2`,
+      isWalletVerified: r.baseLvl >= 5,
       buildings: blds,
       units: { trooper: 10 + r.baseLvl * 2, mech: r.baseLvl >= 4 ? 2 : 0, tank: r.baseLvl >= 6 ? 1 : 0, drone: 0 },
       ledger: [],
@@ -386,7 +416,7 @@ function buildSeedState(): PersistedState {
     doubleMiningActive: false,
     globalSpcEmittedToday: 0.142,
     balanceVersion: 1,
-    adminPasswordHash: null,
+    referralPercentage: Number(process.env.REFERRAL_PERCENTAGE || 5),
   };
 }
 
@@ -420,6 +450,10 @@ class GameStore {
       delete (this.state as any).alliances;
       dirty = true;
     }
+    if ((this.state as any).adminPasswordHash !== undefined) {
+      delete (this.state as any).adminPasswordHash;
+      dirty = true;
+    }
     for (const u of Object.values(this.state.users || {})) {
       if (!VALID_LANGS.has(u.lang)) {
         u.lang = 'en';
@@ -428,10 +462,53 @@ class GameStore {
       const beforeLen = u.buildings.length;
       u.buildings = u.buildings.filter((b) => VALID_BUILDINGS.has(b.type));
       if (u.buildings.length !== beforeLen) dirty = true;
-      const turretBld = u.buildings.find((b) => b.type === 'turrets');
-      if (turretBld && (!turretBld.unlocked || turretBld.level < 1)) {
-        turretBld.unlocked = true;
-        turretBld.level = Math.max(1, turretBld.level);
+      if (typeof u.tonBalance !== 'number' || !Number.isFinite(u.tonBalance)) {
+        u.tonBalance = 0;
+        dirty = true;
+      }
+      if (typeof u.isWalletVerified !== 'boolean') {
+        u.isWalletVerified = false;
+        dirty = true;
+      }
+      if (u.walletAddress === undefined) {
+        u.walletAddress = u.tonAddress || null;
+        dirty = true;
+      }
+      const bannedFlag = Boolean(u.isBanned || u.banned);
+      if (u.isBanned !== bannedFlag || u.banned !== bannedFlag) {
+        u.isBanned = bannedFlag;
+        u.banned = bannedFlag;
+        dirty = true;
+      }
+      if (u.referrerId === undefined) {
+        u.referrerId = null;
+        dirty = true;
+      }
+      u.isAdmin = isTelegramAdmin(u.telegramId);
+      if ((u as any).depositMemo !== undefined) {
+        delete (u as any).depositMemo;
+        dirty = true;
+      }
+      if (Array.isArray(u.ledger)) {
+        const beforeLedger = u.ledger.length;
+        u.ledger = u.ledger
+          .map((l) =>
+            (l.kind as string) === 'DEPOSIT' && l.memo?.startsWith('verify_')
+              ? { ...l, kind: 'WALLET_VERIFY' as const }
+              : l
+          )
+          .filter((l) => (l.kind as string) !== 'DEPOSIT');
+        if (u.ledger.length !== beforeLedger) dirty = true;
+      }
+      if (!VALID_SKINS.has(u.avatarId)) {
+        u.avatarId = 'cmd_1';
+        dirty = true;
+      }
+      if (!u.activeSkin || !VALID_SKINS.has(u.activeSkin)) {
+        u.activeSkin = u.avatarId;
+        dirty = true;
+      } else if (u.activeSkin === 'cmd_1' && u.avatarId !== 'cmd_1') {
+        u.activeSkin = u.avatarId;
         dirty = true;
       }
       if ((u as any).allianceId !== undefined || (u as any).allianceName !== undefined) {
@@ -439,6 +516,13 @@ class GameStore {
         delete (u as any).allianceName;
         dirty = true;
       }
+    }
+    if (!Array.isArray(this.state.processedVerifyTxHashes)) {
+      this.state.processedVerifyTxHashes = [];
+      dirty = true;
+    }
+    for (const h of this.state.processedVerifyTxHashes) {
+      this.idempotencySeen.add(`verify_tx_${h}`);
     }
     if (dirty) this.persist();
   }
@@ -466,33 +550,44 @@ class GameStore {
   }
 
   public getOrCreateTelegramUser(tgId: string, username: string, lang?: string, refTgId?: string): StoreUser {
+    const cleanRef = refTgId ? refTgId.replace(/^ref_/i, '').trim() : undefined;
     const existing = Object.values(this.state.users).find((u) => u.telegramId === tgId);
     if (existing) {
+      existing.isAdmin = isTelegramAdmin(tgId);
+      if (existing.isAdmin) existing.role = 'ADMIN';
       this.tickUserProgress(existing.id);
       return existing;
     }
 
     const now = Date.now();
     const id = `user_${tgId}`;
+    const validRef = cleanRef && cleanRef !== tgId ? cleanRef : null;
+    const isAdmin = isTelegramAdmin(tgId);
+
     const newUser: StoreUser = {
       id,
       telegramId: tgId,
       username: username || `Cmdr_${tgId.slice(-4)}`,
       avatarId: 'cmd_1',
       lang: (VALID_LANGS.has(lang || '') ? lang : 'en') as SupportedLang,
-      role: 'PLAYER',
+      role: isAdmin ? 'ADMIN' : 'PLAYER',
       crystals: BALANCE.economy.startingCrystals,
       food: BALANCE.economy.startingFood,
       energy: BALANCE.economy.startingEnergy,
       maxEnergy: BALANCE.economy.maxEnergy,
       energyUpdatedAt: now,
       spcBalance: BALANCE.economy.startingSpc,
+      tonBalance: 0,
       gems: BALANCE.economy.startingGems,
       trophies: 500,
       power: 0,
       shieldUntil: null,
       tonAddress: null,
-      depositMemo: `NV-${tgId}`,
+      walletAddress: null,
+      isWalletVerified: false,
+      isBanned: false,
+      isAdmin,
+      referrerId: validRef,
       dailyStreak: 1,
       streakClaimedToday: false,
       buildersTotal: 1,
@@ -503,7 +598,7 @@ class GameStore {
       trainingQueue: [],
       quests: createDefaultQuests(),
       referrals: {
-        inviteLink: `t.me/spacearmy_bot?start=${tgId}`,
+        inviteLink: `t.me/spacearmy_bot?start=ref_${tgId}`,
         totalFriends: 0,
         totalEarnedCrystals: 0,
         totalEarnedSpc: 0,
@@ -536,8 +631,8 @@ class GameStore {
     this.state.users[id] = newUser;
 
     // Anti-fraud self-referral block & one-referrer rule
-    if (refTgId && refTgId !== tgId) {
-      const referrer = Object.values(this.state.users).find((u) => u.telegramId === refTgId);
+    if (validRef) {
+      const referrer = Object.values(this.state.users).find((u) => u.telegramId === validRef);
       if (referrer) {
         const regBonus = BALANCE.referrals.registrationCrystalBonus;
         referrer.crystals += regBonus;
@@ -550,7 +645,8 @@ class GameStore {
           earnedCrystals: regBonus,
           earnedSpc: 0,
           tier: 1,
-          qualified: true,
+          qualified: false,
+          isWalletVerified: false,
           joinedAt: now,
         });
         this.appendLedger(referrer, {
@@ -565,6 +661,7 @@ class GameStore {
       }
     }
 
+    void recordPgUserRegistration(tgId, newUser.username, validRef || undefined);
     this.persist();
     return newUser;
   }
@@ -715,7 +812,38 @@ class GameStore {
       status: 'CONFIRMED',
       memo,
     });
+    if (kind !== 'REFERRAL') {
+      this.awardVerifiedReferralCommission(u, allowed, key);
+    }
     return allowed;
+  }
+
+  private awardVerifiedReferralCommission(earner: StoreUser, earnedSpc: number, sourceKey: string) {
+    if (!earner.referrerId || !earner.isWalletVerified || earnedSpc <= 0) return;
+    const pctNum = this.getReferralPercentage();
+    const pct = pctNum / 100;
+    const commission = Number((earnedSpc * pct).toFixed(6));
+    if (commission <= 0) return;
+
+    const referrer = Object.values(this.state.users).find((u) => u.telegramId === earner.referrerId);
+    if (referrer && !referrer.banned && !referrer.isBanned) {
+      referrer.spcBalance = Number((referrer.spcBalance + commission).toFixed(6));
+      referrer.referrals.totalEarnedSpc = Number((referrer.referrals.totalEarnedSpc + commission).toFixed(6));
+      const friendEntry = referrer.referrals.friends.find((f) => f.telegramId === earner.telegramId);
+      if (friendEntry) {
+        friendEntry.earnedSpc = Number((friendEntry.earnedSpc + commission).toFixed(6));
+      }
+      this.appendLedger(referrer, {
+        idempotencyKey: `ref_comm_${sourceKey}_${earner.telegramId}`,
+        kind: 'REFERRAL',
+        currency: 'SPC',
+        amount: commission,
+        balanceAfter: referrer.spcBalance,
+        status: 'CONFIRMED',
+        memo: `${pctNum}% from ${earner.username}`,
+      });
+    }
+    void creditPgReferralCommission(earner.telegramId, earnedSpc);
   }
 
   private creditAutoMiningSpc(u: StoreUser, rawAmount: number): number {
@@ -746,6 +874,7 @@ class GameStore {
         memo: todayMemo,
       });
     }
+    this.awardVerifiedReferralCommission(u, allowed, `automine_${Date.now()}`);
     return allowed;
   }
 
@@ -917,10 +1046,63 @@ class GameStore {
     });
   }
 
+  private buildWarTargetDTO(u: StoreUser, me?: StoreUser): WarTargetDTO {
+    const bMap = {} as Record<BuildingType, number>;
+    for (const b of u.buildings) bMap[b.type] = b.level;
+    const shieldGenLvl = bMap.shield_gen || 0;
+    const protect = Math.min(0.55, BALANCE.economy.warehouseProtectionBase + shieldGenLvl * 0.02);
+    const lootableCrystals = Math.max(180, Math.round(u.crystals * BALANCE.economy.raidLootRatio * (1 - protect)));
+    const lootableFood = Math.max(140, Math.round(u.food * BALANCE.economy.raidLootRatio * (1 - protect)));
+    const lootableSpc = Number(Math.min(BALANCE.economy.spcLootCapPerRaid, Math.max(0.0025, u.spcBalance * 0.14)).toFixed(4));
+
+    return {
+      id: u.id,
+      telegramId: u.telegramId,
+      username: u.username,
+      avatarId: u.activeSkin || u.avatarId,
+      power: u.power,
+      trophies: u.trophies,
+      baseLevel: bMap.base || 1,
+      shieldUntil: u.shieldUntil,
+      lootPreview: {
+        crystals: lootableCrystals,
+        food: lootableFood,
+        spc: lootableSpc,
+      },
+      isRevenge: Boolean(me && Math.abs(u.power - me.power) < 25000 && u.id === 'npc_3'),
+      buildings: bMap,
+    };
+  }
+
+  public getWarTargetById(attackerId: string, targetId: string): WarTargetDTO | undefined {
+    const me = this.getUser(attackerId);
+    const u = Object.values(this.state.users).find(
+      (item) =>
+        (item.id === targetId || item.telegramId === targetId) &&
+        item.id !== attackerId &&
+        !item.banned &&
+        !item.isBanned
+    );
+    if (!u) return undefined;
+    this.tickUserProgress(u.id);
+    return this.buildWarTargetDTO(u, me);
+  }
+
+  public consumeEnergyForBattle(userId: string): StoreUser {
+    return this.withUserLock(userId, () => {
+      const u = this.getUser(userId);
+      if (!u) throw new Error('User not found');
+      if (u.energy < 1) throw new Error('Not enough Energy (1 required)');
+      u.energy -= 1;
+      u.energyUpdatedAt = Date.now();
+      return u;
+    });
+  }
+
   public getWarTargets(userId: string, query?: string): WarTargetDTO[] {
     const me = this.getUser(userId);
     const list = Object.values(this.state.users)
-      .filter((u) => u.id !== userId && !u.banned)
+      .filter((u) => u.id !== userId && !u.banned && !u.isBanned)
       .sort((a, b) => b.power - a.power);
 
     const filtered = query
@@ -931,33 +1113,7 @@ class GameStore {
         )
       : list;
 
-    return filtered.slice(0, 12).map((u) => {
-      const bMap = {} as Record<BuildingType, number>;
-      for (const b of u.buildings) bMap[b.type] = b.level;
-      const shieldGenLvl = bMap.shield_gen || 0;
-      const protect = Math.min(0.55, BALANCE.economy.warehouseProtectionBase + shieldGenLvl * 0.02);
-      const lootableCrystals = Math.max(180, Math.round(u.crystals * BALANCE.economy.raidLootRatio * (1 - protect)));
-      const lootableFood = Math.max(140, Math.round(u.food * BALANCE.economy.raidLootRatio * (1 - protect)));
-      const lootableSpc = Number(Math.min(BALANCE.economy.spcLootCapPerRaid, Math.max(0.0025, u.spcBalance * 0.14)).toFixed(4));
-
-      return {
-        id: u.id,
-        telegramId: u.telegramId,
-        username: u.username,
-        avatarId: u.avatarId,
-        power: u.power,
-        trophies: u.trophies,
-        baseLevel: bMap.base || 1,
-        shieldUntil: u.shieldUntil,
-        lootPreview: {
-          crystals: lootableCrystals,
-          food: lootableFood,
-          spc: lootableSpc,
-        },
-        isRevenge: Boolean(me && Math.abs(u.power - me.power) < 25000 && u.id === 'npc_3'),
-        buildings: bMap,
-      };
-    });
+    return filtered.slice(0, 12).map((u) => this.buildWarTargetDTO(u, me));
   }
 
   public commitBattleResult(
@@ -967,6 +1123,15 @@ class GameStore {
     lostUnits: Record<UnitType, number>
   ) {
     return this.withUserLock(attackerId, () => {
+      const existingReplay = this.state.replays[replay.id];
+      if (existingReplay) {
+        return {
+          replay: existingReplay,
+          creditedSpc: existingReplay.lootSpc,
+          attacker: this.getUser(attackerId),
+        };
+      }
+
       const attacker = this.getUser(attackerId);
       if (!attacker) throw new Error('Attacker not found');
 
@@ -984,6 +1149,9 @@ class GameStore {
       attacker.shieldUntil = null;
       attacker.crystals += replay.lootCrystals;
       attacker.food += replay.lootFood;
+      attacker.attacksToday += 1;
+      attacker.lastAttackAt = Date.now();
+
       const creditedSpc = this.creditSpcWithCaps(
         attacker,
         replay.lootSpc,
@@ -1000,6 +1168,7 @@ class GameStore {
         attacker.trophies = Math.max(0, attacker.trophies - 8);
       }
       attacker.battlePassXp += 40 + replay.stars * 20;
+      attacker.power = calculatePlayerPower(attacker.buildings, attacker.units);
       this.state.replays[replay.id] = replay;
 
       // Apply shield & trophy loss to defender
@@ -1009,7 +1178,7 @@ class GameStore {
         if (replay.stars > 0) defender.trophies = Math.max(0, defender.trophies - replay.stars * 10);
       }
 
-      return { replay, creditedSpc };
+      return { replay, creditedSpc, attacker };
     });
   }
 
@@ -1066,42 +1235,81 @@ class GameStore {
       if (!u) throw new Error('User not found');
       if (!isValidTonAddress(address)) throw new Error('Invalid TON address (UQ.../EQ...)');
       u.tonAddress = address.trim();
-      return { tonAddress: u.tonAddress };
+      u.walletAddress = address.trim();
+      return { tonAddress: u.tonAddress, isWalletVerified: u.isWalletVerified };
     });
   }
 
-  public checkDeposit(userId: string, txHash?: string) {
+  public isVerifyTxProcessed(txHash: string): boolean {
+    if (!txHash) return false;
+    return (
+      this.idempotencySeen.has(`verify_tx_${txHash}`) ||
+      Boolean(this.state.processedVerifyTxHashes?.includes(txHash))
+    );
+  }
+
+  public markWalletVerified(userId: string, walletAddress: string, txHash: string) {
     return this.withUserLock(userId, () => {
       const u = this.getUser(userId);
       if (!u) throw new Error('User not found');
-      // Idempotent TON Jetton deposit verification hook
-      const hash = txHash && txHash.length >= 12 ? txHash : `ton_${Date.now().toString(16)}`;
-      const key = `dep_${hash}`;
-      if (this.idempotencySeen.has(key)) {
-        return { found: false, message: 'Transaction already credited' };
+      const verifyKey = `verify_tx_${txHash}`;
+      if (this.isVerifyTxProcessed(txHash) && !u.isWalletVerified) {
+        throw new Error('Verification transaction hash already claimed');
       }
-      const depositAmt = 0.05;
-      u.spcBalance = Number((u.spcBalance + depositAmt).toFixed(6));
+      this.idempotencySeen.add(verifyKey);
+      if (!this.state.processedVerifyTxHashes) this.state.processedVerifyTxHashes = [];
+      if (txHash && !this.state.processedVerifyTxHashes.includes(txHash)) {
+        this.state.processedVerifyTxHashes.push(txHash);
+        if (this.state.processedVerifyTxHashes.length > 2000) {
+          this.state.processedVerifyTxHashes.shift();
+        }
+      }
+
+      const cleanAddr = walletAddress.trim();
+      u.isWalletVerified = true;
+      u.walletAddress = cleanAddr;
+      u.tonAddress = cleanAddr;
       this.appendLedger(u, {
-        idempotencyKey: key,
-        kind: 'DEPOSIT',
-        currency: 'SPC',
-        amount: depositAmt,
-        balanceAfter: u.spcBalance,
+        idempotencyKey: `verify_${u.telegramId}_${txHash}`,
+        kind: 'WALLET_VERIFY',
+        currency: 'TON',
+        amount: 0.1,
+        balanceAfter: u.tonBalance,
         status: 'CONFIRMED',
-        txHash: hash,
-        memo: u.depositMemo,
+        txHash,
+        memo: `verify_${u.telegramId}`,
       });
-      return { found: true, amount: depositAmt, txHash: hash };
+
+      if (u.referrerId) {
+        const referrer = Object.values(this.state.users).find((r) => r.telegramId === u.referrerId);
+        const friend = referrer?.referrals.friends.find((f) => f.telegramId === u.telegramId);
+        if (friend) {
+          friend.isWalletVerified = true;
+          friend.qualified = true;
+        }
+      }
+      void markPgWalletVerified(u.telegramId, cleanAddr);
+      return { isWalletVerified: true, walletAddress: cleanAddr, txHash };
     });
+  }
+
+  public markWalletVerifiedByTelegramId(telegramId: string, walletAddress: string, txHash: string): boolean {
+    if (this.isVerifyTxProcessed(txHash)) return false;
+    const u = Object.values(this.state.users).find((item) => item.telegramId === telegramId);
+    if (!u) return false;
+    this.markWalletVerified(u.id, walletAddress, txHash);
+    return true;
   }
 
   public requestWithdraw(userId: string, toAddress: string, amount: number) {
     return this.withUserLock(userId, () => {
       const u = this.getUser(userId);
       if (!u) throw new Error('User not found');
+      if (!u.isWalletVerified) {
+        throw new Error('Please verify your wallet by paying 0.1 GRAM.');
+      }
       if (!isValidTonAddress(toAddress)) throw new Error('Invalid TON destination address');
-      if (u.banned || u.shadowBanned) throw new Error('Account under compliance review');
+      if (u.banned || u.isBanned || u.shadowBanned) throw new Error('Account under compliance review');
       if (amount < BALANCE.economy.withdrawalMinSpc) {
         throw new Error(`Minimum withdrawal is ${BALANCE.economy.withdrawalMinSpc} SPC`);
       }
@@ -1145,18 +1353,75 @@ class GameStore {
     });
   }
 
-  public getLeaderboard() {
+  public getReferralPercentage(): number {
+    if (typeof this.state.referralPercentage === 'number' && Number.isFinite(this.state.referralPercentage)) {
+      return this.state.referralPercentage;
+    }
+    return Number(process.env.REFERRAL_PERCENTAGE || 5);
+  }
+
+  public getUserByIdOrTelegramId(idOrTg: string): StoreUser | undefined {
+    if (this.state.users[idOrTg]) return this.getUser(idOrTg);
+    const byTg = Object.values(this.state.users).find((u) => u.telegramId === idOrTg);
+    if (byTg) return this.getUser(byTg.id);
+    return undefined;
+  }
+
+  public getLeaderboard(limit = 50) {
+    return this.getTopSpcLeaderboard(limit);
+  }
+
+  public getTopSpcLeaderboard(limit = 50) {
     return Object.values(this.state.users)
-      .filter((u) => !u.banned)
-      .sort((a, b) => b.trophies - a.trophies)
-      .slice(0, 25)
+      .filter((u) => !u.banned && !u.isBanned)
+      .sort((a, b) => b.spcBalance - a.spcBalance || b.trophies - a.trophies)
+      .slice(0, limit)
       .map((u, idx) => ({
         rank: idx + 1,
+        id: u.id,
         telegramId: u.telegramId,
         username: u.username,
-        avatarId: u.avatarId,
+        avatarId: u.activeSkin || u.avatarId,
+        spcBalance: u.spcBalance,
+        tonBalance: u.tonBalance || 0,
         trophies: u.trophies,
         power: u.power,
+        isWalletVerified: u.isWalletVerified,
+      }));
+  }
+
+  public getAdminUsersDetailed() {
+    return Object.values(this.state.users)
+      .sort((a, b) => b.spcBalance - a.spcBalance)
+      .map((u) => ({
+        id: u.id,
+        telegramId: u.telegramId,
+        username: u.username,
+        avatarId: u.activeSkin || u.avatarId,
+        power: u.power,
+        trophies: u.trophies,
+        spcBalance: u.spcBalance,
+        tonBalance: u.tonBalance || 0,
+        crystals: u.crystals,
+        walletAddress: u.walletAddress || u.tonAddress || null,
+        isWalletVerified: u.isWalletVerified,
+        banned: u.banned,
+        isBanned: u.isBanned,
+        shadowBanned: u.shadowBanned,
+        referrerId: u.referrerId || null,
+        totalReferrals: u.referrals?.totalFriends || 0,
+        transactionHistory: (u.ledger || [])
+          .slice(0, 30)
+          .map((l) => ({
+            id: l.id,
+            kind: l.kind,
+            currency: l.currency,
+            amount: l.amount,
+            status: l.status,
+            txHash: l.txHash || null,
+            memo: l.memo || null,
+            createdAt: l.createdAt,
+          })),
       }));
   }
 
@@ -1164,19 +1429,48 @@ class GameStore {
     return this.state.replays[id];
   }
 
-  public updateSettings(userId: string, patch: Partial<StoreUser['settings']> & { lang?: SupportedLang; avatarId?: string; username?: string }) {
+  public updateSettings(
+    userId: string,
+    patch: Partial<StoreUser['settings']> & {
+      lang?: SupportedLang;
+      avatarId?: string;
+      activeSkin?: string;
+      username?: string;
+    }
+  ) {
     return this.withUserLock(userId, () => {
       const u = this.getUser(userId);
       if (!u) throw new Error('User not found');
       if (patch.lang && VALID_LANGS.has(patch.lang)) u.lang = patch.lang;
-      if (patch.avatarId) u.avatarId = patch.avatarId;
+
+      const requestedSkin = patch.activeSkin || patch.avatarId;
+      if (requestedSkin && VALID_SKINS.has(requestedSkin)) {
+        u.avatarId = requestedSkin;
+        u.activeSkin = requestedSkin;
+        if (!u.unlockedSkins.includes(requestedSkin)) {
+          u.unlockedSkins.push(requestedSkin);
+        }
+        if (u.referrerId) {
+          const referrer = Object.values(this.state.users).find((r) => r.telegramId === u.referrerId);
+          const friend = referrer?.referrals.friends.find((f) => f.telegramId === u.telegramId);
+          if (friend) friend.avatarId = requestedSkin;
+        }
+      }
+
       if (patch.username) u.username = patch.username.slice(0, 20);
-      u.settings = { ...u.settings, ...patch };
+      if (typeof patch.sfxVolume === 'number') u.settings.sfxVolume = patch.sfxVolume;
+      if (typeof patch.musicVolume === 'number') u.settings.musicVolume = patch.musicVolume;
+      if (typeof patch.haptics === 'boolean') u.settings.haptics = patch.haptics;
+      if (patch.quality === 'low' || patch.quality === 'med' || patch.quality === 'high') {
+        u.settings.quality = patch.quality;
+      }
+      if (typeof patch.nightMode === 'boolean') u.settings.nightMode = patch.nightMode;
+      if (typeof patch.notifications === 'boolean') u.settings.notifications = patch.notifications;
       return u;
     });
   }
 
-  // Admin Methods
+  // Admin Methods (authenticated via ADMIN_TELEGRAM_ID — no password)
   public getAdminOverview() {
     const allUsers = Object.values(this.state.users);
     const totalSpc = allUsers.reduce((acc, u) => acc + u.spcBalance, 0);
@@ -1190,22 +1484,37 @@ class GameStore {
       maintenanceMode: this.state.maintenanceMode,
       killSwitchSpc: this.state.killSwitchSpc,
       doubleMiningActive: this.state.doubleMiningActive,
+      referralPercentage: this.getReferralPercentage(),
+      treasuryAddress: getTreasuryWalletAddress(),
       balanceVersion: this.state.balanceVersion,
-      users: allUsers.map((u) => ({
-        id: u.id,
-        telegramId: u.telegramId,
-        username: u.username,
-        power: u.power,
-        trophies: u.trophies,
-        spcBalance: u.spcBalance,
-        crystals: u.crystals,
-        banned: u.banned,
-        shadowBanned: u.shadowBanned,
-      })),
+      users: this.getAdminUsersDetailed(),
       withdrawals: this.state.withdrawals,
+      leaderboard: this.getTopSpcLeaderboard(50),
       auditLogs: this.state.auditLogs.slice(0, 40),
       broadcasts: this.state.broadcasts,
     };
+  }
+
+  public getWithdrawalById(withdrawalId: string): WithdrawalRequest | undefined {
+    return this.state.withdrawals.find((w) => w.id === withdrawalId);
+  }
+
+  public markWithdrawalCompleted(actor: string, withdrawalId: string, txHash: string) {
+    const wd = this.state.withdrawals.find((w) => w.id === withdrawalId);
+    if (!wd) throw new Error('Withdrawal not found');
+    wd.status = 'CONFIRMED';
+    wd.txHash = txHash;
+    wd.reviewedBy = actor;
+    wd.updatedAt = Date.now();
+    const u = this.state.users[wd.userId];
+    const ledgerRow = u?.ledger.find((l) => l.kind === 'WITHDRAW' && l.memo?.includes(wd.toAddress.slice(0, 4)));
+    if (ledgerRow) {
+      ledgerRow.status = 'CONFIRMED';
+      ledgerRow.txHash = txHash;
+    }
+    this.logAudit(actor, 'WITHDRAW_APPROVE_PAYOUT', wd.id, `${wd.netSpc} SPC to ${wd.toAddress} (${txHash})`);
+    this.persist();
+    return wd;
   }
 
   public adminUpdateWithdrawal(actor: string, withdrawalId: string, action: 'APPROVE' | 'SENT' | 'REJECT') {
@@ -1239,10 +1548,37 @@ class GameStore {
     return wd;
   }
 
-  public adminAdjustUser(actor: string, userId: string, patch: { spcDelta?: number; crystalsDelta?: number; banned?: boolean; shadowBanned?: boolean }) {
+  public adminAdjustUser(
+    actor: string,
+    userId: string,
+    patch: {
+      spcDelta?: number;
+      crystalsDelta?: number;
+      spcBalance?: number;
+      tonBalance?: number;
+      crystals?: number;
+      banned?: boolean;
+      isBanned?: boolean;
+      shadowBanned?: boolean;
+    }
+  ) {
     const u = this.state.users[userId];
     if (!u) throw new Error('User not found');
-    if (patch.spcDelta) {
+    if (typeof patch.spcBalance === 'number' && Number.isFinite(patch.spcBalance)) {
+      const delta = Number((patch.spcBalance - u.spcBalance).toFixed(6));
+      u.spcBalance = Math.max(0, Number(patch.spcBalance.toFixed(6)));
+      if (delta !== 0) {
+        this.appendLedger(u, {
+          idempotencyKey: `adm_set_${Date.now()}_${u.id}`,
+          kind: 'ADMIN_ADJUST',
+          currency: 'SPC',
+          amount: delta,
+          balanceAfter: u.spcBalance,
+          status: 'CONFIRMED',
+          memo: `Admin SPC balance set by ${actor}`,
+        });
+      }
+    } else if (patch.spcDelta) {
       u.spcBalance = Math.max(0, Number((u.spcBalance + patch.spcDelta).toFixed(6)));
       this.appendLedger(u, {
         idempotencyKey: `adm_${Date.now()}_${u.id}`,
@@ -1254,18 +1590,56 @@ class GameStore {
         memo: `Admin adjustment by ${actor}`,
       });
     }
-    if (patch.crystalsDelta) u.crystals = Math.max(0, u.crystals + patch.crystalsDelta);
-    if (typeof patch.banned === 'boolean') u.banned = patch.banned;
+    if (typeof patch.tonBalance === 'number' && Number.isFinite(patch.tonBalance)) {
+      const tonDelta = Number((patch.tonBalance - (u.tonBalance || 0)).toFixed(6));
+      u.tonBalance = Math.max(0, Number(patch.tonBalance.toFixed(6)));
+      if (tonDelta !== 0) {
+        this.appendLedger(u, {
+          idempotencyKey: `adm_ton_${Date.now()}_${u.id}`,
+          kind: 'ADMIN_ADJUST',
+          currency: 'TON',
+          amount: tonDelta,
+          balanceAfter: u.tonBalance,
+          status: 'CONFIRMED',
+          memo: `Admin TON balance set by ${actor}`,
+        });
+      }
+    }
+    if (typeof patch.crystals === 'number' && Number.isFinite(patch.crystals)) {
+      u.crystals = Math.max(0, Math.round(patch.crystals));
+    } else if (patch.crystalsDelta) {
+      u.crystals = Math.max(0, u.crystals + patch.crystalsDelta);
+    }
+    const banVal = typeof patch.isBanned === 'boolean' ? patch.isBanned : patch.banned;
+    if (typeof banVal === 'boolean') {
+      u.banned = banVal;
+      u.isBanned = banVal;
+      void setPgUserBanned(u.telegramId, banVal);
+    }
     if (typeof patch.shadowBanned === 'boolean') u.shadowBanned = patch.shadowBanned;
     this.logAudit(actor, 'USER_ADJUST', u.telegramId, JSON.stringify(patch));
     this.persist();
     return u;
   }
 
-  public adminUpdateFlags(actor: string, flags: { maintenanceMode?: boolean; killSwitchSpc?: boolean; doubleMiningActive?: boolean }) {
+  public adminUpdateFlags(
+    actor: string,
+    flags: {
+      maintenanceMode?: boolean;
+      killSwitchSpc?: boolean;
+      doubleMiningActive?: boolean;
+      referralPercentage?: number;
+    }
+  ) {
     if (typeof flags.maintenanceMode === 'boolean') this.state.maintenanceMode = flags.maintenanceMode;
     if (typeof flags.killSwitchSpc === 'boolean') this.state.killSwitchSpc = flags.killSwitchSpc;
     if (typeof flags.doubleMiningActive === 'boolean') this.state.doubleMiningActive = flags.doubleMiningActive;
+    if (
+      typeof flags.referralPercentage === 'number' &&
+      Number.isFinite(flags.referralPercentage)
+    ) {
+      this.state.referralPercentage = Math.max(0, Math.min(50, Number(flags.referralPercentage.toFixed(2))));
+    }
     this.logAudit(actor, 'UPDATE_FLAGS', 'SYSTEM', JSON.stringify(flags));
     this.persist();
   }
@@ -1280,15 +1654,6 @@ class GameStore {
 
   public isMaintenanceMode() {
     return this.state.maintenanceMode;
-  }
-
-  public getAdminPasswordHash() {
-    return this.state.adminPasswordHash;
-  }
-
-  public setAdminPasswordHash(hash: string) {
-    this.state.adminPasswordHash = hash;
-    this.persist();
   }
 
   public logAudit(actor: string, action: string, target: string, details: string) {

@@ -1,5 +1,5 @@
+import 'dotenv/config';
 import crypto from 'crypto';
-import dotenv from 'dotenv';
 import express from 'express';
 import fs from 'fs';
 import http from 'http';
@@ -7,12 +7,22 @@ import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { WebSocket, WebSocketServer } from 'ws';
 import { z } from 'zod';
-import { gameStore, type StoreUser } from './apps/api/store.ts';
+import {
+  gameStore,
+  getTreasuryWalletAddress,
+  isTelegramAdmin,
+  type StoreUser,
+} from './apps/api/store.ts';
 import {
   generateRawAssetWithGemini,
   getGeneratedAssetsStatus,
   saveProcessedAsset,
 } from './apps/api/assetGenerator.ts';
+import {
+  buildVerifyCommentPayloadBase64,
+  pollToncenterVerifyPayments,
+  sendSpcJettonPayout,
+} from './apps/api/tonService.ts';
 import { startBackgroundWorkers } from './apps/api/workers.ts';
 import { createNovaBot } from './apps/bot/bot.ts';
 import { BALANCE, getBuildingLevelSpec } from './packages/shared/balance.ts';
@@ -23,8 +33,6 @@ import {
 } from './packages/shared/battleSim.ts';
 import { verifyTelegramInitData } from './packages/shared/tonUtils.ts';
 import type { BuildingType, UnitType } from './packages/shared/types.ts';
-
-dotenv.config();
 
 const PORT = Number(process.env.PORT || 3000);
 const JWT_SECRET = process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex');
@@ -62,20 +70,6 @@ function verifyToken(token: string | undefined): JwtPayload | null {
   } catch {
     return null;
   }
-}
-
-function hashPassword(password: string): string {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
-  return `${salt}:${derived}`;
-}
-
-function verifyPassword(password: string, stored: string): boolean {
-  const [salt, hash] = stored.split(':');
-  if (!salt || !hash) return false;
-  const derived = crypto.scryptSync(password, salt, 64);
-  const hashBuf = Buffer.from(hash, 'hex');
-  return derived.length === hashBuf.length && crypto.timingSafeEqual(derived, hashBuf);
 }
 
 // In-memory sliding window rate limiter
@@ -155,12 +149,26 @@ async function bootstrap() {
     }
   });
 
+  // TonConnect 2.0 Manifest (dynamic origin so previews and production work seamlessly)
+  app.get('/tonconnect-manifest.json', (req, res) => {
+    const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'https';
+    const host = req.get('host') || 'localhost:3000';
+    const baseUrl = `${proto}://${host}`;
+    res.json({
+      url: baseUrl,
+      name: 'NOVA INVASION',
+      iconUrl: `${baseUrl}/assets/icon_spc_coin.png`,
+    });
+  });
+
   // Health & Maintenance status
   app.get('/api/health', (_req, res) => {
+    const botToken = process.env.BOT_TOKEN || process.env.TELEGRAM_BOT_TOKEN;
     res.json({
       ok: true,
       version: '1.0.0',
       maintenanceMode: gameStore.isMaintenanceMode(),
+      telegramGuardRequired: Boolean(botToken),
       timestamp: Date.now(),
     });
   });
@@ -182,7 +190,6 @@ async function bootstrap() {
         '/api/battles/{id}/replay': { get: { summary: 'Fetch signed deterministic battle replay' } },
         '/api/quests/{id}/claim': { post: { summary: 'Claim quest reward' } },
         '/api/wallet/connect': { post: { summary: 'Bind TON wallet address' } },
-        '/api/wallet/deposit/check': { post: { summary: 'Check/credit TON SPC deposit' } },
         '/api/wallet/withdraw': { post: { summary: 'Request SPC withdrawal' } },
         '/api/leaderboard': { get: { summary: 'Global commander leaderboard' } },
         '/api/levels/{building}': { get: { summary: 'Level 1-30 progression table for building' } },
@@ -201,14 +208,23 @@ async function bootstrap() {
     const parsed = authSchema.safeParse(req.body || {});
     if (!parsed.success) return res.status(400).json({ error: 'Invalid request' });
 
-    const botToken = process.env.TELEGRAM_BOT_TOKEN;
+    const botToken = process.env.BOT_TOKEN || process.env.TELEGRAM_BOT_TOKEN;
     const { initData, ref, lang } = parsed.data;
 
     let user: StoreUser;
-    if (initData && botToken) {
+    if (botToken) {
+      if (!initData) {
+        return res.status(401).json({
+          error: '🔒 ACCESS DENIED. Open this app inside Telegram.',
+          telegramGuardRequired: true,
+        });
+      }
       const check = verifyTelegramInitData(initData, botToken);
       if (!check.valid || !check.user) {
-        return res.status(401).json({ error: check.error || 'Unauthorized Telegram initData' });
+        return res.status(401).json({
+          error: check.error || 'Unauthorized Telegram initData',
+          telegramGuardRequired: true,
+        });
       }
       user = gameStore.getOrCreateTelegramUser(
         String(check.user.id),
@@ -216,19 +232,39 @@ async function bootstrap() {
         check.user.language_code || lang,
         check.startParam || ref
       );
+    } else if (initData) {
+      // Parse unsigned Telegram user in preview when BOT_TOKEN isn't set
+      let previewTgId = '749208573';
+      let previewUsername = 'CmdrVanguard';
+      try {
+        const sp = new URLSearchParams(initData);
+        const uStr = sp.get('user');
+        if (uStr) {
+          const parsedUser = JSON.parse(uStr);
+          if (parsedUser?.id) previewTgId = String(parsedUser.id);
+          if (parsedUser?.username || parsedUser?.first_name) {
+            previewUsername = String(parsedUser.username || parsedUser.first_name);
+          }
+        }
+      } catch {
+        // fallback
+      }
+      user = gameStore.getOrCreateTelegramUser(previewTgId, previewUsername, lang || 'en', ref);
     } else {
       // Browser / AI Studio preview fallback commander session
       user = gameStore.getOrCreateTelegramUser('749208573', 'CmdrVanguard', lang || 'en', ref);
     }
 
-    if (user.banned) return res.status(403).json({ error: 'Commander account suspended' });
-
     const token = signToken({ sub: user.id, tgId: user.telegramId, role: user.role });
-    res.json({ token, user: toClientProfile(user) });
+    res.json({
+      token,
+      user: toClientProfile(user),
+      telegramGuardRequired: Boolean(botToken),
+    });
   });
 
-  // Auth middleware for player routes
-  function requireAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
+  // Session middleware allowing /api/me to report ban status cleanly
+  function requireSession(req: express.Request, res: express.Response, next: express.NextFunction) {
     const authHeader = req.headers.authorization;
     const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : undefined;
     const payload = verifyToken(token);
@@ -236,16 +272,28 @@ async function bootstrap() {
 
     const user = gameStore.getUser(payload.sub);
     if (!user) return res.status(401).json({ error: 'User not found' });
-    if (user.banned) return res.status(403).json({ error: 'Account banned' });
 
     (req as any).user = user;
     next();
   }
 
+  // Auth middleware for player mutations/gameplay
+  function requireAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
+    requireSession(req, res, () => {
+      const user = (req as any).user as StoreUser;
+      if (user.banned || user.isBanned) return res.status(403).json({ error: 'SYSTEM BANNED' });
+      next();
+    });
+  }
+
   // Player Profile & Base
-  app.get('/api/me', requireAuth, (req, res) => {
+  app.get('/api/me', requireSession, (req, res) => {
     const user = gameStore.getUser((req as any).user.id)!;
-    res.json({ user: toClientProfile(user), maintenanceMode: gameStore.isMaintenanceMode() });
+    res.json({
+      user: toClientProfile(user),
+      maintenanceMode: gameStore.isMaintenanceMode(),
+      telegramGuardRequired: Boolean(process.env.BOT_TOKEN || process.env.TELEGRAM_BOT_TOKEN),
+    });
   });
 
   app.get('/api/base', requireAuth, (req, res) => {
@@ -367,16 +415,47 @@ async function bootstrap() {
 
   app.get('/api/referrals', requireAuth, (req, res) => {
     const user = gameStore.getUser((req as any).user.id)!;
-    res.json({ referrals: user.referrals });
+    res.json({
+      referrals: {
+        ...user.referrals,
+        referralPercentage: gameStore.getReferralPercentage(),
+      },
+    });
+  });
+
+  app.get('/api/referrals/:userId', requireAuth, (req, res) => {
+    const reqUser = (req as any).user as StoreUser;
+    const requestedId = String(req.params.userId || '').trim();
+    const target = gameStore.getUserByIdOrTelegramId(requestedId);
+    if (!target) {
+      return res.status(404).json({ error: 'Player not found' });
+    }
+    const isOwner = target.id === reqUser.id || target.telegramId === reqUser.telegramId;
+    if (!isOwner && !isTelegramAdmin(reqUser.telegramId)) {
+      return res.status(403).json({ error: 'Access denied' });
+    }
+    res.json({
+      referrals: {
+        ...target.referrals,
+        referralPercentage: gameStore.getReferralPercentage(),
+      },
+    });
   });
 
   app.get('/api/wallet', requireAuth, (req, res) => {
     const user = gameStore.getUser((req as any).user.id)!;
+    const treasuryAddress = getTreasuryWalletAddress();
+    const verifyMemo = `verify_${user.telegramId}`;
     res.json({
       spcBalance: user.spcBalance,
+      tonBalance: user.tonBalance || 0,
       tonAddress: user.tonAddress,
-      depositMemo: user.depositMemo,
-      hotWalletAddress: process.env.HOT_WALLET_ADDRESS || 'UQBxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx94K2',
+      walletAddress: user.walletAddress,
+      isWalletVerified: user.isWalletVerified,
+      verifyMemo,
+      verifyPayloadBase64: buildVerifyCommentPayloadBase64(user.telegramId),
+      treasuryAddress,
+      hotWalletAddress: treasuryAddress,
       ledger: user.ledger,
     });
   });
@@ -392,36 +471,70 @@ async function bootstrap() {
     }
   });
 
-  app.post('/api/wallet/deposit/check', requireAuth, (req, res) => {
+  const handleAutoVerifyCheck = async (req: express.Request, res: express.Response) => {
     try {
       const user = (req as any).user as StoreUser;
-      const txHash = typeof req.body?.txHash === 'string' ? req.body.txHash : undefined;
-      const result = gameStore.checkDeposit(user.id, txHash);
-      res.json({ ...result, user: toClientProfile(gameStore.getUser(user.id)!) });
+      if (user.isWalletVerified) {
+        return res.json({
+          verified: true,
+          walletAddress: user.walletAddress,
+          user: toClientProfile(user),
+        });
+      }
+
+      const pollRes = await pollToncenterVerifyPayments();
+      const freshUser = gameStore.getUser(user.id)!;
+
+      if (pollRes.rateLimited && !freshUser.isWalletVerified) {
+        return res.status(429).json({
+          verified: false,
+          rateLimited: true,
+          error: 'Toncenter API rate limit reached, retrying shortly...',
+          user: toClientProfile(freshUser),
+        });
+      }
+
+      res.json({
+        verified: Boolean(freshUser.isWalletVerified),
+        walletAddress: freshUser.walletAddress,
+        newlyVerifiedCount: pollRes.newlyVerifiedCount,
+        user: toClientProfile(freshUser),
+      });
     } catch (e: any) {
-      res.status(400).json({ error: e.message });
+      res.status(400).json({ error: e?.message || 'Wallet verification check failed' });
     }
-  });
+  };
+
+  app.post('/api/wallet/verify-check', requireAuth, handleAutoVerifyCheck);
+  app.post('/api/wallet/check-verification', requireAuth, handleAutoVerifyCheck);
+  app.get('/api/wallet/check-verification', requireAuth, handleAutoVerifyCheck);
+  app.post('/api/wallet/verify', requireAuth, handleAutoVerifyCheck);
 
   const withdrawSchema = z.object({
     address: z.string().min(10),
     amount: z.number().positive(),
   });
 
-  app.post('/api/wallet/withdraw', requireAuth, (req, res) => {
+  const handleWithdrawRequest = (req: express.Request, res: express.Response) => {
+    const user = (req as any).user as StoreUser;
+    if (!user.isWalletVerified) {
+      return res.status(403).json({ error: 'Please verify your wallet by paying 0.1 GRAM.' });
+    }
     const parsed = withdrawSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'Invalid withdrawal payload' });
     try {
-      const user = (req as any).user as StoreUser;
       const wd = gameStore.requestWithdraw(user.id, parsed.data.address, parsed.data.amount);
       res.json({ withdrawal: wd, user: toClientProfile(gameStore.getUser(user.id)!) });
     } catch (e: any) {
       res.status(400).json({ error: e.message });
     }
-  });
+  };
+
+  app.post('/api/withdrawals', requireAuth, handleWithdrawRequest);
+  app.post('/api/wallet/withdraw', requireAuth, handleWithdrawRequest);
 
   app.get('/api/leaderboard', requireAuth, (_req, res) => {
-    res.json({ leaderboard: gameStore.getLeaderboard() });
+    res.json({ leaderboard: gameStore.getTopSpcLeaderboard(50) });
   });
 
   app.get('/api/levels/:building', (req, res) => {
@@ -446,56 +559,80 @@ async function bootstrap() {
     }
   });
 
-  // Admin Console Auth (env ADMIN_PASSCODE or one-time bootstrap password claim)
-  app.get('/api/admin/auth/status', (_req, res) => {
-    const hasEnv = Boolean(process.env.ADMIN_PASSCODE);
-    const hasClaimed = Boolean(gameStore.getAdminPasswordHash());
-    res.json({ configured: hasEnv || hasClaimed, mode: hasEnv ? 'env' : hasClaimed ? 'claimed' : 'unclaimed' });
-  });
-
-  app.post('/api/admin/auth/claim', (req, res) => {
-    if (process.env.ADMIN_PASSCODE || gameStore.getAdminPasswordHash()) {
-      return res.status(400).json({ error: 'Admin passcode already configured' });
-    }
-    const password = String(req.body?.password || '');
-    if (password.length < 6) return res.status(400).json({ error: 'Passcode must be at least 6 characters' });
-    gameStore.setAdminPasswordHash(hashPassword(password));
-    const adminToken = signToken({ sub: 'admin_root', tgId: 'ADMIN', role: 'OWNER' }, 43200);
-    res.json({ adminToken });
-  });
-
-  app.post('/api/admin/auth/login', (req, res) => {
-    const password = String(req.body?.password || '');
-    const envPass = process.env.ADMIN_PASSCODE;
-    if (envPass) {
-      const a = Buffer.from(password);
-      const b = Buffer.from(envPass);
-      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-        return res.status(401).json({ error: 'Invalid admin passcode' });
-      }
-    } else {
-      const stored = gameStore.getAdminPasswordHash();
-      if (!stored || !verifyPassword(password, stored)) {
-        return res.status(401).json({ error: 'Invalid admin passcode' });
-      }
-    }
-    const adminToken = signToken({ sub: 'admin_root', tgId: 'ADMIN', role: 'OWNER' }, 43200);
-    res.json({ adminToken });
-  });
-
+  // Passwordless Admin Guard via ADMIN_TELEGRAM_ID
   function requireAdmin(req: express.Request, res: express.Response, next: express.NextFunction) {
     const authHeader = req.headers.authorization;
     const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : undefined;
     const payload = verifyToken(token);
-    if (!payload || (payload.role !== 'OWNER' && payload.role !== 'ADMIN')) {
-      return res.status(403).json({ error: 'Admin access required' });
+    if (!payload) {
+      return res.status(401).json({ error: 'Unauthorized' });
     }
-    (req as any).adminActor = payload.tgId;
+    const user = gameStore.getUser(payload.sub);
+    if (!user || !isTelegramAdmin(user.telegramId)) {
+      return res.status(403).json({ error: 'Admin access denied for this Telegram ID' });
+    }
+    (req as any).adminActor = user.telegramId;
     next();
   }
 
   app.get('/api/admin/overview', requireAdmin, (_req, res) => {
-    res.json(gameStore.getAdminOverview());
+    const overview = gameStore.getAdminOverview();
+    res.json({
+      ...overview,
+      withdrawals: overview.withdrawals.map((w) => ({
+        ...w,
+        username: gameStore.getUser(w.userId)?.username || `Cmdr_${w.telegramId.slice(-4)}`,
+      })),
+    });
+  });
+
+  app.get('/api/admin/users', requireAdmin, (_req, res) => {
+    res.json({ users: gameStore.getAdminUsersDetailed() });
+  });
+
+  app.get('/api/admin/leaderboard', requireAdmin, (_req, res) => {
+    res.json({ leaderboard: gameStore.getTopSpcLeaderboard(50) });
+  });
+
+  app.post('/api/admin/withdrawals/:id/approve', requireAdmin, async (req, res) => {
+    const withdrawalId = String(req.params.id);
+    const wd = gameStore.getWithdrawalById(withdrawalId);
+    if (!wd) {
+      return res.status(404).json({ error: 'Withdrawal not found' });
+    }
+    if (wd.status === 'CONFIRMED' || wd.status === 'REJECTED') {
+      return res.status(400).json({ error: `Withdrawal already ${wd.status.toLowerCase()}` });
+    }
+
+    try {
+      const payout = await sendSpcJettonPayout({
+        withdrawalId: wd.id,
+        toAddress: wd.toAddress,
+        amount: wd.netSpc,
+      });
+      const completed = gameStore.markWithdrawalCompleted(
+        (req as any).adminActor,
+        wd.id,
+        payout.txHash
+      );
+      return res.json({ withdrawal: completed, payout });
+    } catch (e: any) {
+      // Do NOT change DB status to completed if on-chain payout fails
+      return res.status(400).json({ error: e?.message || 'Jetton payout failed' });
+    }
+  });
+
+  app.post('/api/admin/withdrawals/:id/reject', requireAdmin, (req, res) => {
+    try {
+      const wd = gameStore.adminUpdateWithdrawal(
+        (req as any).adminActor,
+        String(req.params.id),
+        'REJECT'
+      );
+      res.json({ withdrawal: wd });
+    } catch (e: any) {
+      res.status(400).json({ error: e.message });
+    }
   });
 
   app.post('/api/admin/withdrawals/:id', requireAdmin, (req, res) => {
@@ -508,19 +645,50 @@ async function bootstrap() {
     }
   });
 
+  const adminUserPatchSchema = z.object({
+    spcBalance: z.number().min(0).optional(),
+    tonBalance: z.number().min(0).optional(),
+    crystals: z.number().min(0).optional(),
+    spcDelta: z.number().optional(),
+    crystalsDelta: z.number().optional(),
+    isBanned: z.boolean().optional(),
+    banned: z.boolean().optional(),
+    shadowBanned: z.boolean().optional(),
+  });
+
   app.post('/api/admin/users/:id', requireAdmin, (req, res) => {
+    const parsed = adminUserPatchSchema.safeParse(req.body || {});
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid user update payload' });
     try {
-      const u = gameStore.adminAdjustUser((req as any).adminActor, String(req.params.id), req.body || {});
+      const u = gameStore.adminAdjustUser((req as any).adminActor, String(req.params.id), parsed.data);
       res.json({ user: toClientProfile(u) });
     } catch (e: any) {
       res.status(400).json({ error: e.message });
     }
   });
 
-  app.post('/api/admin/flags', requireAdmin, (req, res) => {
-    gameStore.adminUpdateFlags((req as any).adminActor, req.body || {});
-    res.json({ ok: true });
+  const adminSettingsSchema = z.object({
+    maintenanceMode: z.boolean().optional(),
+    killSwitchSpc: z.boolean().optional(),
+    doubleMiningActive: z.boolean().optional(),
+    referralPercentage: z.number().min(0).max(50).optional(),
   });
+
+  const handleAdminSettingsUpdate = (req: express.Request, res: express.Response) => {
+    const parsed = adminSettingsSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid settings payload' });
+    }
+    gameStore.adminUpdateFlags((req as any).adminActor, parsed.data);
+    res.json({
+      ok: true,
+      referralPercentage: gameStore.getReferralPercentage(),
+      treasuryAddress: getTreasuryWalletAddress(),
+    });
+  };
+
+  app.post('/api/admin/flags', requireAdmin, handleAdminSettingsUpdate);
+  app.post('/api/admin/settings', requireAdmin, handleAdminSettingsUpdate);
 
   app.post('/api/admin/broadcast', requireAdmin, (req, res) => {
     const msg = String(req.body?.message || '');
@@ -546,11 +714,14 @@ async function bootstrap() {
     sim: BattleSimulation;
     interval: NodeJS.Timeout;
     ws: WebSocket | null;
+    finalized?: boolean;
   }
 
   const activeBattles = new Map<string, ActiveBattleSession>();
 
   function finalizeBattle(session: ActiveBattleSession) {
+    if (session.finalized) return;
+    session.finalized = true;
     clearInterval(session.interval);
     activeBattles.delete(session.battleId);
     const stats = session.sim.getProgressStats();
@@ -604,6 +775,7 @@ async function bootstrap() {
           replay: committed.replay,
           lostUnits,
           stats: { ...stats, lootEarned: { ...stats.lootEarned, spc: committed.creditedSpc } },
+          user: committed.attacker ? toClientProfile(committed.attacker) : undefined,
         })
       );
     }
@@ -634,12 +806,13 @@ async function bootstrap() {
       try {
         const msg = JSON.parse(raw.toString());
         if (msg.type === 'battle:start') {
-          const targetId = String(msg.targetId || '');
+          const targetId = String(msg.targetId || '').trim();
           const attacker = gameStore.getUser(auth.sub);
-          const targets = gameStore.getWarTargets(auth.sub);
-          const target = targets.find((t) => t.id === targetId) || targets[0];
+          const target = targetId
+            ? gameStore.getWarTargetById(auth.sub, targetId)
+            : gameStore.getWarTargets(auth.sub)[0];
           if (!attacker || !target) {
-            ws.send(JSON.stringify({ type: 'error', error: 'Target not found' }));
+            ws.send(JSON.stringify({ type: 'error', error: 'Target profile not found' }));
             return;
           }
           if (attacker.energy < 1) {
@@ -653,10 +826,10 @@ async function bootstrap() {
             return;
           }
 
-          attacker.energy -= 1;
+          const updatedAttacker = gameStore.consumeEnergyForBattle(attacker.id);
           const seed = crypto.randomInt(1, 2_000_000_000);
           const battleId = `bat_${crypto.randomUUID().slice(0, 10)}`;
-          const availableSquad = { ...attacker.units };
+          const availableSquad = { ...updatedAttacker.units };
 
           const sim = new BattleSimulation({
             seed,
@@ -667,7 +840,7 @@ async function bootstrap() {
 
           const session: ActiveBattleSession = {
             battleId,
-            attackerId: attacker.id,
+            attackerId: updatedAttacker.id,
             defenderId: target.id,
             defenderName: target.username,
             defenderAvatar: target.avatarId,
@@ -688,6 +861,7 @@ async function bootstrap() {
                     type: 'battle:state',
                     tick: sim.tick,
                     stats: sim.getProgressStats(),
+                    remainingSquad: sim.remainingSquad,
                   })
                 );
               }
@@ -708,6 +882,7 @@ async function bootstrap() {
               defender: target,
               availableSquad,
               lootPool: target.lootPreview,
+              user: toClientProfile(updatedAttacker),
             })
           );
         } else if (msg.type === 'battle:deploy') {
@@ -716,7 +891,7 @@ async function bootstrap() {
           const unitType = msg.unitType as UnitType;
           const x = Number(msg.x);
           const y = Number(msg.y);
-          const ok = session.sim.deployUnit(unitType, x, y);
+          const ok = session.sim.deployUnit(unitType, x, y, true);
           if (ok) {
             ws.send(
               JSON.stringify({
